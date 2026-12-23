@@ -1,12 +1,43 @@
 #!/system/bin/sh
 
 PT="/tmp/production_tool"
+ROOT_WAS_RO=0
+
+# Shell builtins only (awk may not exist on the device). The last "/" entry
+# wins: a "rootfs / rootfs rw" line can precede the real root filesystem.
+is_root_ro() {
+    root_opts=""
+    while read -r _dev mnt _type opts _rest; do
+        [ "$mnt" = "/" ] && root_opts="$opts"
+    done < /proc/mounts
+    case ",$root_opts," in
+        *,ro,*) return 0 ;;
+    esac
+    return 1
+}
+
+restore_root_mount() {
+    if [ "$ROOT_WAS_RO" -eq 1 ]; then
+        mount -o ro,remount / >/dev/null 2>&1 || true
+        ROOT_WAS_RO=0
+    fi
+}
+
+die() {
+    echo "production_tool error: $1" >&2
+    restore_root_mount
+    if [ -x /data/local/led_effect.sh ]; then
+        /data/local/led_effect.sh blink red 10 >/dev/null 2>&1 || true
+    fi
+    exit 1
+}
 
 # ── ADB settings ──────────────────────────────────────────────────────────────
-# locked_mode only controls ADB-over-network (TCP); USB-cable ADB is left
-# alone either way. Skipped entirely when locked_mode is set, so the
-# network port never comes up even briefly during install.
-if ! grep -q '"locked_mode"[[:space:]]*:[[:space:]]*true' $PT/config.json; then
+# locked_mode and adb_enabled control ADB-over-network (TCP); USB-cable ADB is
+# left alone either way. Fail closed if config.json is missing.
+if [ -r "$PT/config.json" ] \
+    && ! grep -q '"locked_mode"[[:space:]]*:[[:space:]]*true' "$PT/config.json" \
+    && ! grep -q '"adb_enabled"[[:space:]]*:[[:space:]]*false' "$PT/config.json"; then
     setprop service.adb.tcp.port 5555
     setprop persist.adb.tcp.port 5555
     setprop persist.sys.usb.config mtp,adb
@@ -15,14 +46,21 @@ if ! grep -q '"locked_mode"[[:space:]]*:[[:space:]]*true' $PT/config.json; then
     start adbd
 fi
 
-# ── Wi-Fi client settings ──────────────────────────────────────────────────────
-cp $PT/wpa_supplicant.conf /data/misc/wifi/wpa_supplicant.conf
-chmod 660 /data/misc/wifi/wpa_supplicant.conf
-chown system:wifi /data/misc/wifi/wpa_supplicant.conf
+# install LED helper early so it can show Wi-Fi connection progress and errors
+cp "$PT/led_effect.sh" /data/local/led_effect.sh || die "failed to copy led_effect.sh"
+chmod 755 /data/local/led_effect.sh || die "failed to chmod led_effect.sh"
 
-# install LED helper early so it can show Wi-Fi connection progress below
-cp $PT/led_effect.sh /data/local/led_effect.sh
-chmod 755 /data/local/led_effect.sh
+# ── Wi-Fi client settings ──────────────────────────────────────────────────────
+# Copy to a temp file and apply permissions/ownership before atomic move so
+# credentials are never briefly world-readable.
+WPA_TMP="/data/misc/wifi/.wpa_supplicant.conf.tmp.$$"
+(
+    umask 077
+    cp "$PT/wpa_supplicant.conf" "$WPA_TMP"
+) || die "failed to copy wpa_supplicant.conf"
+chmod 660 "$WPA_TMP" || { rm -f "$WPA_TMP"; die "failed to chmod wpa_supplicant.conf"; }
+chown system:wifi "$WPA_TMP" || { rm -f "$WPA_TMP"; die "failed to chown wpa_supplicant.conf"; }
+mv "$WPA_TMP" /data/misc/wifi/wpa_supplicant.conf || { rm -f "$WPA_TMP"; die "failed to install wpa_supplicant.conf"; }
 
 wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconfigure
 
@@ -30,7 +68,7 @@ wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconfigure
 # Skipped when wpa_supplicant.conf still carries the placeholder SSID: there is
 # nothing to associate with, and burning 5 minutes here would only delay the
 # setup AP that the user needs in order to enter their credentials.
-CONFIGURED_SSID=$(sed -n 's/^[[:space:]]*ssid="\(.*\)"[[:space:]]*$/\1/p' /data/misc/wifi/wpa_supplicant.conf 2>/dev/null | head -n 1)
+CONFIGURED_SSID=$(sed -n '/^[[:space:]]*#/d; s/^[[:space:]]*ssid="\([^"]*\)".*$/\1/p' /data/misc/wifi/wpa_supplicant.conf 2>/dev/null | head -n 1)
 if [ -n "$CONFIGURED_SSID" ] && [ "$CONFIGURED_SSID" != "ssid" ]; then
     i=0
     while [ $i -lt 500 ]; do
@@ -45,37 +83,50 @@ fi
 # ── Install MQTT bridge (persistent, survives USB removal) ────────────────────
 
 # copy config and bridge script to /data/local (always writable)
-cp $PT/config.json       /data/local/config.json
-cp $PT/mqtt_bridge.py    /data/local/mqtt_bridge.py
-cp $PT/config_server.py  /data/local/config_server.py
-cp $PT/disable_p2p_ap.sh /data/local/disable_p2p_ap.sh
-cp $PT/VERSION           /data/local/cube-j1-mqtt.version
-chmod 600 /data/local/config.json
-chmod 755 /data/local/mqtt_bridge.py
-chmod 755 /data/local/config_server.py
-chmod 755 /data/local/disable_p2p_ap.sh
-chmod 644 /data/local/cube-j1-mqtt.version
+CFG_TMP="/data/local/.config.json.tmp.$$"
+(
+    umask 077
+    cp "$PT/config.json" "$CFG_TMP"
+) || die "failed to copy config.json"
+chmod 600 "$CFG_TMP" || { rm -f "$CFG_TMP"; die "failed to chmod config.json"; }
+mv "$CFG_TMP" /data/local/config.json || { rm -f "$CFG_TMP"; die "failed to install config.json"; }
+
+cp "$PT/mqtt_bridge.py"    /data/local/mqtt_bridge.py        || die "failed to copy mqtt_bridge.py"
+cp "$PT/config_server.py"  /data/local/config_server.py      || die "failed to copy config_server.py"
+cp "$PT/disable_p2p_ap.sh" /data/local/disable_p2p_ap.sh     || die "failed to copy disable_p2p_ap.sh"
+cp "$PT/VERSION"           /data/local/cube-j1-mqtt.version  || die "failed to copy VERSION"
+chmod 755 /data/local/mqtt_bridge.py                         || die "failed to chmod mqtt_bridge.py"
+chmod 755 /data/local/config_server.py                       || die "failed to chmod config_server.py"
+chmod 755 /data/local/disable_p2p_ap.sh                      || die "failed to chmod disable_p2p_ap.sh"
+chmod 644 /data/local/cube-j1-mqtt.version                   || die "failed to chmod VERSION"
 
 # make root filesystem writable so we can update init RC files
-mount -o rw,remount /
+# Always remount - it is a no-op when / is already rw. is_root_ro only decides
+# whether to put it back afterwards, so misreading it can't break the install.
+if is_root_ro; then
+    ROOT_WAS_RO=1
+fi
+mount -o rw,remount / || echo "production_tool warning: remount of / failed" >&2
 
 # disable wisund (it holds /dev/ttyS1 and blocks our bridge)
-cp $PT/wisund_disabled.rc /system/etc/init/wisund.rc
+cp "$PT/wisund_disabled.rc" /system/etc/init/wisund.rc || die "failed to install wisund.rc"
 
 # disable ndeclite_agent (depends on wisund socket, not needed)
-cp $PT/ndeclite_disabled.rc /system/etc/init/ndeclite_agent.rc
+cp "$PT/ndeclite_disabled.rc" /system/etc/init/ndeclite_agent.rc || die "failed to install ndeclite_agent.rc"
 
 # install our MQTT bridge as an init service (auto-start on next boot)
-cp $PT/mqtt_ha_bridge.rc /system/etc/init/mqtt_ha_bridge.rc
+cp "$PT/mqtt_ha_bridge.rc" /system/etc/init/mqtt_ha_bridge.rc || die "failed to install mqtt_ha_bridge.rc"
 
 # install config web UI as an init service
-cp $PT/config_server.rc /system/etc/init/cubej_web_ui.rc
+cp "$PT/config_server.rc" /system/etc/init/cubej_web_ui.rc || die "failed to install cubej_web_ui.rc"
 
 # install the factory P2P/AP controller as an init service (runs on every boot
 # and decides whether the CubeJ-xxxxxx AP stays up - see disable_p2p_ap.sh)
-cp $PT/disable_p2p_ap.rc /system/etc/init/disable_p2p_ap.rc
+cp "$PT/disable_p2p_ap.rc" /system/etc/init/disable_p2p_ap.rc || die "failed to install disable_p2p_ap.rc"
 
-# ── Stop conflicting services immediately ──────────────────────────────────────
+restore_root_mount
+
+# ── Stop conflicting services immediately ─────────────────────────────────────
 stop wisund
 stop NDEcLiteAgent
 sleep 2
