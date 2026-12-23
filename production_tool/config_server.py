@@ -243,8 +243,12 @@ def validate_config_values(cfg):
         # before a knob existed would otherwise coerce to 0 and be rejected
         # by that knob's range check, blocking every save until the user
         # filled in a field they never set.
+        raw_val = cfg.get(key, DEFAULTS.get(key, 0))
+        if isinstance(raw_val, bool):
+            errors.append("{} must be a number".format(key))
+            continue
         try:
-            cfg[key] = int(cfg.get(key, DEFAULTS.get(key, 0)))
+            cfg[key] = int(raw_val)
         except Exception:
             errors.append("{} must be a number".format(key))
 
@@ -258,6 +262,8 @@ def validate_config_values(cfg):
         errors.append("poll_interval must be 30 seconds or more (Wi-SUN duty cycle limit)")
     if not str(cfg.get("web_user", "")):
         errors.append("web_user must not be empty")
+    if not str(cfg.get("serial_port", "")).strip():
+        errors.append("serial_port must not be empty")
     if cfg.get("log_max_bytes", 0) < 65536:
         errors.append("log_max_bytes must be at least 65536 (64KB)")
 
@@ -691,11 +697,28 @@ def form_value(form, name, default=""):
     return value
 
 
+MAX_FORM_BODY_SIZE = 64 * 1024
+
+
+def parse_content_length(headers, max_bytes, min_bytes=0):
+    raw_len = headers.get("Content-Length", "0")
+    try:
+        length = int(raw_len)
+    except (ValueError, TypeError):
+        raise ValueError("Invalid Content-Length header")
+    if length < min_bytes or length > max_bytes:
+        raise ValueError("Content-Length must be between {} and {} bytes".format(min_bytes, max_bytes))
+    return length
+
+
 def parse_post_params(handler):
-    length = int(handler.headers.get("Content-Length", "0"))
-    raw = handler.rfile.read(length)
+    length = parse_content_length(handler.headers, MAX_FORM_BODY_SIZE, min_bytes=0)
+    raw = handler.rfile.read(length) if length > 0 else b""
     if not isinstance(raw, str):
-        raw = raw.decode("utf-8")
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Request body must be valid UTF-8")
     return parse_qs(raw, keep_blank_values=True)
 
 
@@ -744,7 +767,8 @@ def validate_wifi(ssid, psk):
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ssid):
         errors.append("SSID must not contain control characters")
     # wpa_supplicant stores the SSID as at most 32 bytes, not 32 characters.
-    if len(ssid.encode("utf-8")) > 32:
+    ssid_bytes = ssid.encode("utf-8") if isinstance(ssid, type(u"")) else ssid
+    if len(ssid_bytes) > 32:
         errors.append("SSID must be 32 bytes or less")
 
     if psk:
@@ -1104,9 +1128,14 @@ def sync_avahi_hostname(device_id):
 
 class ConfigHandler(BaseHTTPRequestHandler):
     server_version = "CubeJ1Config/1.0"
+    timeout = 30
 
     def log_message(self, fmt, *args):
         log("%s - %s" % (self.client_address[0], fmt % args))
+
+    def _web_port(self):
+        cfg = getattr(self.server, "config", None) or load_config()
+        return cfg.get("web_port", DEFAULTS.get("web_port", 8080))
 
     def _send(self, code, body, content_type="text/html; charset=utf-8"):
         if not isinstance(body, bytes):
@@ -1115,15 +1144,21 @@ class ConfigHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
     def _unauthorized(self):
+        body = b"Authentication required\n"
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="Cube J1 MQTT Config"')
         self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
-        self.wfile.write(b"Authentication required\n")
+        self.wfile.write(body)
 
     def _authorized(self):
         cfg = self.server.config
@@ -1173,9 +1208,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
 
     def _setup_only(self):
         self._send(403,
-                   "Only Wi-Fi setup is available over the setup access point.\n"
-                   "Connect to the home network and use http://<device-ip>:8080/ "
-                   "for everything else.\n",
+                   ("Only Wi-Fi setup is available over the setup access point.\n"
+                    "Connect to the home network and use http://<device-ip>:{}/ "
+                    "for everything else.\n").format(self._web_port()),
                    "text/plain; charset=utf-8")
 
     def _handle_setup_get(self, path):
@@ -1202,19 +1237,20 @@ class ConfigHandler(BaseHTTPRequestHandler):
         return self._do_get_main()
 
     def _do_get_main(self):
-        if self.path == "/status.json":
+        path = self.path.split("?", 1)[0]
+        if path == "/status.json":
             if not self._require_auth():
                 return
             self._send(200, json.dumps(load_status(), indent=2) + "\n",
                        "application/json; charset=utf-8")
             return
-        if self.path == "/ota_status.json":
+        if path == "/ota_status.json":
             if not self._require_auth():
                 return
             self._send(200, json.dumps(load_ota_status(), indent=2) + "\n",
                        "application/json; charset=utf-8")
             return
-        if self.path == "/config.json":
+        if path == "/config.json":
             if not self._require_auth():
                 return
             if self._reject_locked():
@@ -1222,13 +1258,13 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(load_config(), indent=2) + "\n",
                        "application/json; charset=utf-8")
             return
-        if self.path == "/mqtt_bridge.log":
+        if path == "/mqtt_bridge.log":
             if not self._require_auth():
                 return
             self._send(200, tail_log_file(BRIDGE_LOG_PATH, 262144) or "No log yet\n",
                        "text/plain; charset=utf-8")
             return
-        if self.path == "/serial.log":
+        if path == "/serial.log":
             if not self._require_auth():
                 return
             if self._reject_locked():
@@ -1236,42 +1272,52 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self._send(200, tail_log_file(SERIAL_LOG_PATH, 262144) or "No log yet\n",
                        "text/plain; charset=utf-8")
             return
-        if self.path not in ("/", "/index.html"):
+        if path not in ("/", "/index.html"):
             self._send(404, "Not found\n", "text/plain; charset=utf-8")
             return
         if not self._require_auth():
             return
         self._send(200, self._render_form())
 
+    def _parse_post_or_400(self):
+        try:
+            return parse_post_params(self)
+        except ValueError as e:
+            self._send(400, "Bad request: {}\n".format(e), "text/plain; charset=utf-8")
+            return None
+
     def do_POST(self):
+        path = self.path.split("?", 1)[0]
         if self._via_setup_ap():
-            if self.path.split("?", 1)[0] != "/wifi/save":
+            if path != "/wifi/save":
                 self._setup_only()
                 return
             if not self._require_auth():
                 return
             self._handle_wifi_save(from_setup_ap=True)
             return
-        if self.path == "/wifi/save":
+        if path == "/wifi/save":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
             self._handle_wifi_save(from_setup_ap=False)
             return
-        if self.path == "/ota/upload":
+        if path == "/ota/upload":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
             self._handle_ota_upload()
             return
-        if self.path == "/ota/rollback":
+        if path == "/ota/rollback":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
-            params = parse_post_params(self)
+            params = self._parse_post_or_400()
+            if params is None:
+                return
             active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
             if not has_ota_backup():
                 self._send(400, self._render_form(errors=["No OTA backup is available to roll back to"], message="Rollback failed", active_section=active_section))
@@ -1279,25 +1325,29 @@ class ConfigHandler(BaseHTTPRequestHandler):
             start_ota_rollback()
             self._send(200, self._render_form(message="OTA rollback accepted. Services will restart.", active_section=active_section))
             return
-        if self.path == "/config/import":
+        if path == "/config/import":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
             self._handle_config_import()
             return
-        if self.path == "/reboot":
+        if path == "/reboot":
             if not self._require_auth():
                 return
-            params = parse_post_params(self)
+            params = self._parse_post_or_400()
+            if params is None:
+                return
             active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
             reboot_device()
             self._send(200, self._render_form(message="Reboot requested. The device will restart in a few seconds.", active_section=active_section))
             return
-        if self.path == "/wisun/rescan":
+        if path == "/wisun/rescan":
             if not self._require_auth():
                 return
-            params = parse_post_params(self)
+            params = self._parse_post_or_400()
+            if params is None:
+                return
             active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
             clear_pan_cache()
             restart_bridge()
@@ -1308,7 +1358,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 active_section=active_section))
             return
 
-        if self.path != "/save":
+        if path != "/save":
             self._send(404, "Not found\n", "text/plain; charset=utf-8")
             return
         if not self._require_auth():
@@ -1316,7 +1366,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
         if self._reject_locked():
             return
 
-        params = parse_post_params(self)
+        params = self._parse_post_or_400()
+        if params is None:
+            return
         active_section = normalize_section_name(params.get("next_section", ["config"])[0], "config")
         cfg = load_config()
         old_adb_enabled = cfg.get("adb_enabled", DEFAULTS.get("adb_enabled"))
@@ -1345,7 +1397,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self._send(500, self._render_form(errors=[str(e)], message="Save failed", active_section=active_section))
 
     def _handle_wifi_save(self, from_setup_ap):
-        params = parse_post_params(self)
+        params = self._parse_post_or_400()
+        if params is None:
+            return
         ssid = params.get("wifi_ssid", [""])[0]
         psk = params.get("wifi_psk", [""])[0]
 
@@ -1373,7 +1427,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
 
         if connected:
             message = ("Connected to {}. The device is now reachable at "
-                       "http://{}:8080/ on your home network.").format(ssid, ip_address or "<device-ip>")
+                       "http://{}:{}/ on your home network.").format(
+                           ssid, ip_address or "<device-ip>", self._web_port())
         else:
             message = ("Saved, but the device has not associated with {} yet. "
                        "Check the password and the 2.4GHz band, then try again."
@@ -1442,12 +1497,12 @@ button {{ font-size: 16px; padding: 11px 20px; width: 100%; border: 1px solid #2
 {form}
 </div>
 <p class="muted note">Only Wi-Fi setup is available here. Meter, MQTT and log
-screens stay on the home network at <code>http://&lt;device-ip&gt;:8080/</code>,
+screens stay on the home network at <code>http://&lt;device-ip&gt;:{web_port}/</code>,
 because this access point uses a fixed, publicly known passphrase.</p>
 </main>
 </body>
 </html>
-""".format(message=message_html, errors=error_html, form=form_html)
+""".format(message=message_html, errors=error_html, form=form_html, web_port=self._web_port())
 
     def _render_wifi_panel(self):
         current = read_wifi_ssid()
@@ -1482,10 +1537,11 @@ setup access point comes back on the next boot.</p>
                 active_section="maintenance"))
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
-        if length < 1 or length > MAX_CONFIG_IMPORT_SIZE:
+        try:
+            length = parse_content_length(self.headers, MAX_CONFIG_IMPORT_SIZE, min_bytes=1)
+        except ValueError as e:
             self._send(400, self._render_form(
-                errors=["Config import size must be between 1 byte and {} bytes".format(MAX_CONFIG_IMPORT_SIZE)],
+                errors=[str(e)],
                 message="Config import failed",
                 active_section="maintenance"))
             return
@@ -1514,6 +1570,8 @@ setup access point comes back on the next boot.</p>
             old_adb_enabled = load_config().get("adb_enabled", DEFAULTS.get("adb_enabled"))
 
             loaded = json.loads(raw, object_pairs_hook=collections.OrderedDict)
+            if not isinstance(loaded, dict):
+                raise ValueError("Config JSON must be an object")
             cfg = collections.OrderedDict(DEFAULTS)
             for key, val in loaded.items():
                 if key in DEFAULTS:
@@ -1553,10 +1611,11 @@ setup access point comes back on the next boot.</p>
                 active_section="maintenance"))
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
-        if length < 1 or length > MAX_OTA_PACKAGE_SIZE:
+        try:
+            length = parse_content_length(self.headers, MAX_OTA_PACKAGE_SIZE, min_bytes=1)
+        except ValueError as e:
             self._send(400, self._render_form(
-                errors=["OTA package size must be between 1 byte and {} bytes".format(MAX_OTA_PACKAGE_SIZE)],
+                errors=[str(e)],
                 message="OTA upload failed",
                 active_section="maintenance"))
             return
