@@ -956,6 +956,12 @@ INVALID_CUMULATIVE_ENERGY = (None, MISSING_CUMULATIVE_ENERGY, 0xFFFFFFFF)
 def apply_energy_scale(measurements, coeff, unit_kwh):
     c = measurements.get("coefficient", coeff)
     u = measurements.get("unit_kwh", unit_kwh)
+    if u is None:
+        # E1 has not been received yet. Guessing would publish a value off by
+        # a power of ten into total_increasing sensors.
+        if any(key.endswith("_raw") for key in measurements):
+            log("Energy unit (E1) not received yet - holding back kWh values")
+        return measurements
     if measurements.get("energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["energy_forward_kwh"] = measurements["energy_forward_raw"] * c * u
     if measurements.get("energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
@@ -1989,7 +1995,7 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
 
     tid       = 1
     coeff     = 1
-    unit_kwh  = 1.0
+    unit_kwh  = None   # unknown until the meter reports E1
     last_ping = monotonic_time()
     last_status_publish = 0
     consecutive_timeouts = 0
