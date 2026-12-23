@@ -13,20 +13,50 @@ LED_R=/sys/class/leds/red/brightness
 LED_G=/sys/class/leds/green/brightness
 LED_B=/sys/class/leds/blue/brightness
 
-led_rgb() {
-    echo "$1" > "$LED_R"
-    echo "$2" > "$LED_G"
-    echo "$3" > "$LED_B"
+HAVE_USLEEP=0
+if command -v usleep >/dev/null 2>&1; then
+    HAVE_USLEEP=1
+fi
+
+sleep_us() {
+    if [ "$HAVE_USLEEP" -eq 1 ]; then
+        usleep "$1"
+    else
+        sleep 1
+    fi
 }
 
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+led_rgb() {
+    [ -n "$1" ] && [ -w "$LED_R" ] && echo "$1" > "$LED_R" 2>/dev/null
+    [ -n "$2" ] && [ -w "$LED_G" ] && echo "$2" > "$LED_G" 2>/dev/null
+    [ -n "$3" ] && [ -w "$LED_B" ] && echo "$3" > "$LED_B" 2>/dev/null
+}
+
+led_saved=0
+orig_r=0
+orig_g=0
+orig_b=0
+
 led_save() {
-    orig_r=$(cat "$LED_R")
-    orig_g=$(cat "$LED_G")
-    orig_b=$(cat "$LED_B")
+    [ -r "$LED_R" ] && orig_r=$(cat "$LED_R" 2>/dev/null)
+    [ -r "$LED_G" ] && orig_g=$(cat "$LED_G" 2>/dev/null)
+    [ -r "$LED_B" ] && orig_b=$(cat "$LED_B" 2>/dev/null)
+    led_saved=1
+    trap 'led_restore' EXIT INT TERM
 }
 
 led_restore() {
-    led_rgb "$orig_r" "$orig_g" "$orig_b"
+    if [ "$led_saved" -eq 1 ]; then
+        led_rgb "$orig_r" "$orig_g" "$orig_b"
+        led_saved=0
+    fi
 }
 
 # Integer HSV->RGB  (H:0-359, S:0-255, V:0-255)
@@ -57,15 +87,24 @@ cmd_rainbow() {
     step=${2:-5}      # degrees per frame (5=smooth, 15=fast)
     delay_ms=${3:-40} # ms per frame
 
+    if ! is_uint "$cycles" || ! is_uint "$step" || ! is_uint "$delay_ms" || [ "$step" -le 0 ]; then
+        echo "Invalid rainbow arguments (step must be > 0)" >&2
+        exit 1
+    fi
+
     led_save
 
     total=$(( cycles * 360 / step ))
     i=0
-    while [ $i -lt $total ]; do
+    while [ "$i" -lt "$total" ]; do
         h=$(( (i * step) % 360 ))
         rgb=$(hsv_to_rgb "$h" 255 255)
-        led_rgb $rgb
-        usleep $(( delay_ms * 1000 ))
+        if [ -n "$rgb" ]; then
+            # shellcheck disable=SC2086
+            set -- $rgb
+            led_rgb "$1" "$2" "$3"
+        fi
+        sleep_us $(( delay_ms * 1000 ))
         i=$(( i + 1 ))
     done
 
@@ -76,6 +115,11 @@ cmd_pulse() {
     color=${1:-white}
     cycles=${2:-3}
 
+    if ! is_uint "$cycles"; then
+        echo "Invalid pulse cycles: $cycles" >&2
+        exit 1
+    fi
+
     case "$color" in
         red)     br=255; bg=0;   bb=0   ;;
         green)   br=0;   bg=255; bb=0   ;;
@@ -88,19 +132,21 @@ cmd_pulse() {
 
     led_save
 
-    for i in $(seq 1 "$cycles"); do
+    i=0
+    while [ "$i" -lt "$cycles" ]; do
         v=0
-        while [ $v -le 255 ]; do
+        while [ "$v" -le 255 ]; do
             led_rgb $(( br * v / 255 )) $(( bg * v / 255 )) $(( bb * v / 255 ))
-            usleep 20000
+            sleep_us 20000
             v=$(( v + 5 ))
         done
         v=255
-        while [ $v -ge 0 ]; do
+        while [ "$v" -ge 0 ]; do
             led_rgb $(( br * v / 255 )) $(( bg * v / 255 )) $(( bb * v / 255 ))
-            usleep 20000
+            sleep_us 20000
             v=$(( v - 5 ))
         done
+        i=$(( i + 1 ))
     done
 
     led_restore
@@ -110,6 +156,11 @@ cmd_blink() {
     color=${1:-white}
     count=${2:-6}
 
+    if ! is_uint "$count"; then
+        echo "Invalid blink count: $count" >&2
+        exit 1
+    fi
+
     case "$color" in
         red)     br=255; bg=0;   bb=0   ;;
         green)   br=0;   bg=255; bb=0   ;;
@@ -122,11 +173,13 @@ cmd_blink() {
 
     led_save
 
-    for i in $(seq 1 "$count"); do
+    i=0
+    while [ "$i" -lt "$count" ]; do
         led_rgb "$br" "$bg" "$bb"
-        usleep 300000
+        sleep_us 300000
         led_rgb 0 0 0
-        usleep 300000
+        sleep_us 300000
+        i=$(( i + 1 ))
     done
 
     led_restore
