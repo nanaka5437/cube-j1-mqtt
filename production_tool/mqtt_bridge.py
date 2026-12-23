@@ -1772,15 +1772,15 @@ def publish_bridge_status(mqtt, device_id):
 # Main
 # ---------------------------------------------------------------------------
 
-def wait_for_next_poll(poll_interval, command_queue, command_event, last_on_demand):
+def wait_for_next_poll(deadline, command_queue, command_event, last_on_demand):
     """Block until the next scheduled poll is due, or a button press arrives.
 
-    Returns the queued action name, or None when poll_interval simply
-    elapsed. Presses that come in faster than ON_DEMAND_MIN_INTERVAL stay
+    deadline is the monotonic time of that poll. Returns the queued action
+    name, or None once the poll is due - which wins over a waiting press, so
+    presses can never postpone it. Presses that come in faster than ON_DEMAND_MIN_INTERVAL stay
     queued until the rate limit lets them through (or until the regular
     poll overtakes them, which serves the same data anyway).
     """
-    deadline = monotonic_time() + poll_interval
     while not _shutdown_event.is_set():
         # Cleared before looking at the queue, never after: a press landing
         # between the check and the clear would otherwise have its wakeup
@@ -1789,6 +1789,8 @@ def wait_for_next_poll(poll_interval, command_queue, command_event, last_on_dema
         if _shutdown_event.is_set():
             return None
         now = monotonic_time()
+        if now >= deadline:
+            return None
         if command_queue:
             ready_at = last_on_demand[0] + ON_DEMAND_MIN_INTERVAL
             if now >= ready_at:
@@ -2003,6 +2005,8 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
         sync_poll_epcs(mqtt, device_id, poll_epcs, poll_epcs_ref)
 
     next_action = None
+    next_poll_at = 0
+    latest_values = {}
     while not _shutdown_event.is_set():
         try:
             if next_action:
@@ -2042,7 +2046,14 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
                     # merge the connection's copy back in - otherwise they'd
                     # drop out of status.json and the Web UI on every cycle.
                     reported = dict(static_values)
-                    reported.update(m)
+                    if epcs != poll_epcs:
+                        # An on-demand read covers only some properties.
+                        m_all = dict(latest_values)
+                        m_all.update(m)
+                        latest_values = m_all
+                    else:
+                        latest_values = dict(m)
+                    reported.update(latest_values)
                     write_status(last_measurement_at=now_str(),
                                  last_values=measurement_summary(reported),
                                  wisun_connected=True,
@@ -2075,7 +2086,9 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
                 publish_bridge_status(mqtt, device_id)
                 last_status_publish = monotonic_time()
 
-            next_action = wait_for_next_poll(poll_interval, command_queue,
+            if epcs == poll_epcs or next_poll_at == 0:
+                next_poll_at = monotonic_time() + poll_interval
+            next_action = wait_for_next_poll(next_poll_at, command_queue,
                                              command_event, last_on_demand)
 
         except Exception as e:
