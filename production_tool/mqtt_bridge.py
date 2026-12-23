@@ -344,16 +344,18 @@ TUNING_DEFAULTS = collections.OrderedDict([
     ("max_consecutive_timeouts",  3),    # silent polls before forcing a rejoin
     ("wisun_retry_delay",         60),   # seconds between failed join attempts
 ])
+# Must match TUNING_RANGES in config_server.py: anything narrower here would
+# silently override a value the Web UI accepted and still displays.
 TUNING_BOUNDS = {
-    "scan_duration_start":       (1, 14),
-    "scan_duration_max":         (1, 14),
+    "scan_duration_start":       (2, 14),
+    "scan_duration_max":         (2, 14),
     "join_timeout":              (10, 600),
     "response_timeout":          (3, 120),
-    "property_map_max_retries":  (1, 20),
-    "property_map_retry_delay":  (1, 60),
+    "property_map_max_retries":  (1, 10),
+    "property_map_retry_delay":  (0, 120),
     "request_interval_ms":       (0, 10000),
-    "max_consecutive_timeouts":  (1, 100),
-    "wisun_retry_delay":         (5, 600),
+    "max_consecutive_timeouts":  (1, 50),
+    "wisun_retry_delay":         (10, 3600),
 }
 TUNING = dict(TUNING_DEFAULTS)
 
@@ -375,11 +377,14 @@ def _safe_int(val, default, min_val=None, max_val=None, name=""):
     return num
 
 def _sanitize_device_id(raw_id):
-    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw_id or "").strip())
+    # json.load() yields unicode on Python 2, where str() would raise
+    # UnicodeEncodeError on the very non-ASCII ids this is meant to fix.
+    text = raw_id if isinstance(raw_id, type(u"")) else str(raw_id or "")
+    cleaned = str(re.sub(r"[^A-Za-z0-9_-]", "_", text.strip()))
     if not cleaned:
         log("Invalid device_id {!r} - falling back to cubej1".format(raw_id))
         return "cubej1"
-    if cleaned != str(raw_id or ""):
+    if cleaned != text:
         log("Sanitized device_id {!r} -> {!r}".format(raw_id, cleaned))
     return cleaned
 
