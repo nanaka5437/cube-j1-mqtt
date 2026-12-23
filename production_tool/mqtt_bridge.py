@@ -21,6 +21,49 @@ import collections
 import re
 import threading
 import datetime
+import signal
+try:
+    import ctypes
+except Exception:
+    ctypes = None
+
+_CLOCK_MONOTONIC = 1
+_librt = None
+if ctypes is not None:
+    try:
+        class _Timespec(ctypes.Structure):
+            _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+        for _lib_name in ("libc.so", "libc.so.6", "librt.so.1"):
+            try:
+                _lib = ctypes.CDLL(_lib_name)
+                if hasattr(_lib, "clock_gettime"):
+                    _lib.clock_gettime.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
+                    _lib.clock_gettime.restype = ctypes.c_int
+                    _librt = _lib
+                    break
+            except Exception:
+                pass
+    except Exception:
+        _librt = None
+
+def monotonic_time():
+    """Return monotonic seconds unaffected by NTP/SNTP wall-clock steps."""
+    if hasattr(time, "monotonic"):
+        return time.monotonic()
+    if _librt is not None:
+        try:
+            ts = _Timespec()
+            if _librt.clock_gettime(_CLOCK_MONOTONIC, ctypes.byref(ts)) == 0:
+                return ts.tv_sec + ts.tv_nsec * 1e-9
+        except Exception:
+            pass
+    try:
+        with open("/proc/uptime", "r") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return time.time()
+
+_shutdown_event = threading.Event()
 
 CONFIG_PATH = "/data/local/config.json"
 LOG_PATH    = "/data/local/mqtt_bridge.log"
@@ -63,6 +106,8 @@ def led_read():
 _log_file = None
 _serial_log_file = None
 _status = {}
+_log_lock = threading.Lock()
+_status_lock = threading.Lock()
 
 def _rotate_if_needed(file_obj, path):
     """Roll path over to path+'.1' once it reaches LOG_MAX_BYTES.
@@ -91,33 +136,49 @@ def log(msg):
     ts = now_str()
     line = "[{}] {}\n".format(ts, msg)
     global _log_file
-    if _log_file:
-        _log_file = _rotate_if_needed(_log_file, LOG_PATH)
-    if _log_file:
-        try:
-            _log_file.write(line)
-            _log_file.flush()
-        except Exception:
-            pass
-    else:
-        sys.stderr.write(line)
-        sys.stderr.flush()
+    with _log_lock:
+        if _log_file:
+            _log_file = _rotate_if_needed(_log_file, LOG_PATH)
+        if _log_file:
+            try:
+                _log_file.write(line)
+                _log_file.flush()
+            except Exception:
+                pass
+        else:
+            sys.stderr.write(line)
+            sys.stderr.flush()
 
 def serial_log(direction, data):
     global _serial_log_file
-    if not _serial_log_file:
-        return
-    _serial_log_file = _rotate_if_needed(_serial_log_file, SERIAL_LOG_PATH)
-    if not _serial_log_file:
-        return
     if isinstance(data, bytes):
         data = data.decode("ascii", "replace")
     ts = now_str()
-    try:
-        _serial_log_file.write("[{}] {} {}\n".format(ts, direction, data.rstrip("\r\n")))
-        _serial_log_file.flush()
-    except Exception:
-        pass
+    line = "[{}] {} {}\n".format(ts, direction, data.rstrip("\r\n"))
+    with _log_lock:
+        if not _serial_log_file:
+            return
+        _serial_log_file = _rotate_if_needed(_serial_log_file, SERIAL_LOG_PATH)
+        if not _serial_log_file:
+            return
+        try:
+            _serial_log_file.write(line)
+            _serial_log_file.flush()
+        except Exception:
+            pass
+
+def close_logs():
+    global _log_file, _serial_log_file
+    with _log_lock:
+        for fobj in (_log_file, _serial_log_file):
+            if fobj:
+                try:
+                    fobj.flush()
+                    fobj.close()
+                except Exception:
+                    pass
+        _log_file = None
+        _serial_log_file = None
 
 def load_config():
     with open(CONFIG_PATH) as f:
@@ -176,20 +237,24 @@ def now_str():
 
 def write_status(**kwargs):
     global _status
-    _status.update(kwargs)
-    _status["updated_at"] = now_str()
-    tmp_path = STATUS_PATH + ".tmp"
-    try:
-        with open(tmp_path, "w") as f:
-            json.dump(_status, f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.rename(tmp_path, STATUS_PATH)
-    except Exception as e:
-        log("status write failed: {}".format(e))
+    err = None
+    with _status_lock:
+        _status.update(kwargs)
+        _status["updated_at"] = now_str()
+        tmp_path = STATUS_PATH + ".tmp"
         try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+            with open(tmp_path, "w") as f:
+                json.dump(_status, f, indent=2, sort_keys=True)
+                f.write("\n")
+            os.rename(tmp_path, STATUS_PATH)
+        except Exception as e:
+            err = e
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+    if err is not None:
+        log("status write failed: {}".format(err))
 
 def epcs_to_hex(epcs):
     return ["0x{:02X}".format(epc) for epc in epcs]
@@ -270,9 +335,9 @@ def serial_write(fd, data):
 def serial_readline(fd, timeout=10):
     """Read one CRLF-terminated line; return decoded str or None on timeout."""
     buf = b""
-    deadline = time.time() + timeout
+    deadline = monotonic_time() + timeout
     while True:
-        remaining = deadline - time.time()
+        remaining = deadline - monotonic_time()
         if remaining <= 0:
             break
         r, _, _ = select.select([fd], [], [], min(remaining, 0.5))
@@ -310,10 +375,10 @@ def skcommand(fd, cmd, timeout=10):
 
     serial_write(fd, cmd + "\r\n")
     lines = []
-    deadline = time.time() + timeout
+    deadline = monotonic_time() + timeout
     try:
-        while time.time() < deadline:
-            line = serial_readline(fd, timeout=max(0.5, deadline - time.time()))
+        while monotonic_time() < deadline:
+            line = serial_readline(fd, timeout=max(0.5, deadline - monotonic_time()))
             if line is None:
                 break
             lines.append(line)
@@ -376,8 +441,8 @@ def skscan(fd):
         pan_list  = []
         current   = {}
         scan_done = False
-        deadline  = time.time() + duration
-        while time.time() < deadline:
+        deadline  = monotonic_time() + duration
+        while monotonic_time() < deadline:
             line = serial_readline(fd, timeout=2)
             if line is None:
                 continue
@@ -411,8 +476,8 @@ def skll64(fd, mac):
     and validated. Returns the candidate string or None on timeout.
     """
     serial_write(fd, "SKLL64 {}\r\n".format(mac))
-    deadline = time.time() + 10
-    while time.time() < deadline:
+    deadline = monotonic_time() + 10
+    while monotonic_time() < deadline:
         line = serial_readline(fd, timeout=2)
         if not line:
             continue
@@ -503,8 +568,8 @@ def join_pan(fd, pan):
     t.daemon = True
     t.start()
     try:
-        deadline = time.time() + TUNING["join_timeout"]
-        while time.time() < deadline:
+        deadline = monotonic_time() + TUNING["join_timeout"]
+        while monotonic_time() < deadline:
             line = serial_readline(fd, timeout=2)
             if line is None:
                 continue
@@ -977,9 +1042,9 @@ def read_erxudp(fd, timeout=15, expected_tid=None):
     current one, e.g. a stale property-map reply consumed by the next
     measurement poll.
     """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        line = serial_readline(fd, timeout=max(0.5, deadline - time.time()))
+    deadline = monotonic_time() + timeout
+    while monotonic_time() < deadline:
+        line = serial_readline(fd, timeout=max(0.5, deadline - monotonic_time()))
         if line is None:
             continue
         if line.startswith("ERXUDP"):
@@ -1046,7 +1111,9 @@ class MQTTClient(object):
         self.on_message    = on_message
         self.sock      = None
         self._out_queue = collections.deque()
+        self._queue_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._stopping = False
         self._packet_id = 0
         # Set when a PINGREQ has gone out and its PINGRESP is still
         # outstanding; cleared by the receive thread.
@@ -1065,7 +1132,7 @@ class MQTTClient(object):
         t.start()
 
     def _keepalive_loop(self):
-        while True:
+        while not self._stopping:
             if self.sock is None:
                 try:
                     self.connect()
@@ -1089,9 +1156,10 @@ class MQTTClient(object):
         self.sock = None
 
     def _queue(self, topic, payload, retain):
-        self._out_queue.append((topic, payload, retain))
-        while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
-            self._out_queue.popleft()
+        with self._queue_lock:
+            self._out_queue.append((topic, payload, retain))
+            while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
+                self._out_queue.popleft()
 
     def connect(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1214,14 +1282,39 @@ class MQTTClient(object):
             self._queue(topic, payload, retain)
 
     def _flush_queue(self):
-        while self._out_queue and self.sock:
-            topic, payload, retain = self._out_queue[0]
+        while self.sock and not self._stopping:
+            with self._queue_lock:
+                if not self._out_queue:
+                    break
+                item = self._out_queue.popleft()
+            topic, payload, retain = item
             try:
                 self._send_raw(self._make_pkt(topic, payload, retain))
-                self._out_queue.popleft()
             except Exception as e:
+                with self._queue_lock:
+                    self._out_queue.appendleft(item)
+                    while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
+                        self._out_queue.pop()
                 log("MQTT queued publish failed: {}".format(e))
                 break
+
+    def disconnect(self):
+        """Gracefully publish offline availability, send MQTT DISCONNECT, and close socket."""
+        self._stopping = True
+        sock = self.sock
+        if not sock:
+            return
+        try:
+            if self.will_topic:
+                self._send_raw(self._make_pkt(self.will_topic, self.will_payload or "offline", retain=self.will_retain))
+            self._send_raw(b"\xE0\x00")
+        except Exception as e:
+            log("MQTT graceful disconnect error: {}".format(e))
+        try:
+            sock.close()
+        except Exception:
+            pass
+        self.sock = None
 
     def _subscribe_all(self):
         if not self.subscriptions:
@@ -1309,13 +1402,13 @@ class MQTTClient(object):
         if not self.sock:
             return
         if (self._pending_ping_since is not None and
-                time.time() - self._pending_ping_since > PING_RESPONSE_TIMEOUT):
+                monotonic_time() - self._pending_ping_since > PING_RESPONSE_TIMEOUT):
             self._drop_connection("PINGRESP timeout ({}s)".format(PING_RESPONSE_TIMEOUT))
             return
         try:
             self._send_raw(b"\xC0\x00")
             if self._pending_ping_since is None:
-                self._pending_ping_since = time.time()
+                self._pending_ping_since = monotonic_time()
         except Exception as e:
             log("MQTT ping error: {}".format(e))
             self._drop_connection(e)
@@ -1518,13 +1611,15 @@ def wait_for_next_poll(poll_interval, command_queue, command_event, last_on_dema
     queued until the rate limit lets them through (or until the regular
     poll overtakes them, which serves the same data anyway).
     """
-    deadline = time.time() + poll_interval
-    while True:
+    deadline = monotonic_time() + poll_interval
+    while not _shutdown_event.is_set():
         # Cleared before looking at the queue, never after: a press landing
         # between the check and the clear would otherwise have its wakeup
         # swallowed and sit unserved until the next scheduled poll.
         command_event.clear()
-        now = time.time()
+        if _shutdown_event.is_set():
+            return None
+        now = monotonic_time()
         if command_queue:
             ready_at = last_on_demand[0] + ON_DEMAND_MIN_INTERVAL
             if now >= ready_at:
@@ -1641,6 +1736,17 @@ def main():
     # the meter can't serve without reaching into the loop's locals.
     command_queue = collections.deque()
     command_event = threading.Event()
+
+    def _handle_shutdown(signum, _frame):
+        log("Received signal {} - shutting down".format(signum))
+        _shutdown_event.set()
+        command_event.set()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_shutdown)
+        except Exception:
+            pass
     poll_epcs_ref = [list(DEFAULT_EPCS)]
     last_on_demand = [0.0]
 
@@ -1659,21 +1765,44 @@ def main():
     publish_ha_discovery(mqtt, device_id)
     publish_bridge_status(mqtt, device_id)
 
-    # Open serial port
-    log("Opening serial {}".format(serial_port))
+    initial_led = led_read()
     fd = None
-    while True:
+    try:
+        # Open serial port
+        log("Opening serial {}".format(serial_port))
+        while not _shutdown_event.is_set():
+            try:
+                fd = open_serial(serial_port)
+                break
+            except Exception as e:
+                log("Serial open failed: {} - retry in 10s".format(e))
+                write_status(last_error="Serial open failed: {}".format(e))
+                _shutdown_event.wait(10)
+        if _shutdown_event.is_set() or fd is None:
+            return
+        _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
+                         command_queue, command_event, last_on_demand, poll_epcs_ref)
+    finally:
+        log("=== mqtt_bridge shutting down ===")
         try:
-            fd = open_serial(serial_port)
-            break
-        except Exception as e:
-            log("Serial open failed: {} - retry in 10s".format(e))
-            write_status(last_error="Serial open failed: {}".format(e))
-            time.sleep(10)
+            mqtt.disconnect()
+        except Exception:
+            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        led_rgb(*initial_led)
+        write_status(mqtt_connected=False, wisun_connected=False)
+        close_logs()
 
+
+def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
+                     command_queue, command_event, last_on_demand, poll_epcs_ref):
     # Wi-SUN join
     ipv6 = None
-    while True:
+    while not _shutdown_event.is_set():
         try:
             ipv6 = wisun_connect(fd, br_id, br_pwd)
             break
@@ -1681,7 +1810,9 @@ def main():
             log("Wi-SUN join failed: {} - retry in {}s".format(e, TUNING["wisun_retry_delay"]))
             write_status(wisun_connected=False,
                          last_error="Wi-SUN join failed: {}".format(e))
-            time.sleep(TUNING["wisun_retry_delay"])
+            _shutdown_event.wait(TUNING["wisun_retry_delay"])
+    if _shutdown_event.is_set() or ipv6 is None:
+        return
 
     log("Meter connected at {}".format(ipv6))
     write_status(wisun_connected=True,
@@ -1691,7 +1822,7 @@ def main():
     tid       = 1
     coeff     = 1
     unit_kwh  = 1.0
-    last_ping = time.time()
+    last_ping = monotonic_time()
     last_status_publish = 0
     consecutive_timeouts = 0
     static_values = {}
@@ -1704,7 +1835,7 @@ def main():
         sync_poll_epcs(mqtt, device_id, poll_epcs, poll_epcs_ref)
 
     next_action = None
-    while True:
+    while not _shutdown_event.is_set():
         try:
             if next_action:
                 epcs = resolve_button_epcs(next_action, poll_epcs)
@@ -1770,13 +1901,13 @@ def main():
                                  last_error="Wi-SUN reconnect failed: {}".format(e2))
                 consecutive_timeouts = 0
 
-            if time.time() - last_ping > 50:
+            if monotonic_time() - last_ping > 50:
                 mqtt.ping()
-                last_ping = time.time()
+                last_ping = monotonic_time()
 
-            if time.time() - last_status_publish > 60:
+            if monotonic_time() - last_status_publish > 60:
                 publish_bridge_status(mqtt, device_id)
-                last_status_publish = time.time()
+                last_status_publish = monotonic_time()
 
             next_action = wait_for_next_poll(poll_interval, command_queue,
                                              command_event, last_on_demand)
@@ -1789,10 +1920,11 @@ def main():
             next_action = None
             try:
                 publish_bridge_status(mqtt, device_id)
-                last_status_publish = time.time()
+                last_status_publish = monotonic_time()
             except Exception as e_pub:
                 log("Status publish failed: {}".format(e_pub))
-            time.sleep(30)
+            if _shutdown_event.wait(30):
+                break
             try:
                 ipv6, poll_epcs, static_values, tid = reconnect_wisun(
                     mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
