@@ -68,7 +68,7 @@ wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconfigure
 # Skipped when wpa_supplicant.conf still carries the placeholder SSID: there is
 # nothing to associate with, and burning 5 minutes here would only delay the
 # setup AP that the user needs in order to enter their credentials.
-CONFIGURED_SSID=$(sed -n '/^[[:space:]]*#/d; s/^[[:space:]]*ssid="\([^"]*\)".*$/\1/p' /data/misc/wifi/wpa_supplicant.conf 2>/dev/null | head -n 1)
+CONFIGURED_SSID=$(sed -n '/^[[:space:]]*#/d; s/^[[:space:]]*ssid="\([^"]*\)".*$/\1/p; s/^[[:space:]]*ssid=\([0-9A-Fa-f][0-9A-Fa-f]*\)[[:space:]]*$/\1/p' /data/misc/wifi/wpa_supplicant.conf 2>/dev/null | head -n 1)
 if [ -n "$CONFIGURED_SSID" ] && [ "$CONFIGURED_SSID" != "ssid" ]; then
     i=0
     while [ $i -lt 500 ]; do

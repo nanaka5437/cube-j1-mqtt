@@ -99,8 +99,10 @@ acquire_lock() {
 # ssid="ssid"; treat that, an empty ssid and a missing file all as "not set up
 # yet", so an untouched install lands in setup mode instead of disabling the
 # only AP the user could have reached it on.
+# wpa_supplicant rewrites a non-ASCII SSID as unquoted hex on save_config, so
+# both forms count. The hex is only tested for presence, never decoded.
 configured_ssid() {
-    sed -n '/^[[:space:]]*#/d; s/^[[:space:]]*ssid="\([^"]*\)".*$/\1/p' "$WPA_CONF" 2>/dev/null | head -n 1
+    sed -n '/^[[:space:]]*#/d; s/^[[:space:]]*ssid="\([^"]*\)".*$/\1/p; s/^[[:space:]]*ssid=\([0-9A-Fa-f][0-9A-Fa-f]*\)[[:space:]]*$/\1/p' "$WPA_CONF" 2>/dev/null | head -n 1
 }
 
 wifi_configured() {

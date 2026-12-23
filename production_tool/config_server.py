@@ -8,6 +8,7 @@ Python 2.7 stdlib only.
 from __future__ import print_function
 
 import base64
+import binascii
 import collections
 import hashlib
 import hmac
@@ -830,9 +831,16 @@ def read_wifi_ssid():
             text = f.read()
     except Exception:
         return ""
-    m = re.search(r'^\s*ssid="(.*)"\s*$', text, re.MULTILINE)
+    m = re.search(r'^\s*ssid=(?:"(.*)"|([0-9A-Fa-f]+))\s*$', text, re.MULTILINE)
     if not m:
         return ""
+    if m.group(2):
+        # wpa_supplicant's own form for SSIDs that are not printable ASCII.
+        try:
+            ssid = binascii.unhexlify(m.group(2))
+        except Exception:
+            return m.group(2)
+        return ssid if isinstance(ssid, str) else ssid.decode("utf-8", "replace")
     ssid = m.group(1)
     return "" if ssid == PLACEHOLDER_SSID else ssid
 
