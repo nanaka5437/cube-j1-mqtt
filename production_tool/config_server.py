@@ -459,6 +459,8 @@ def get_wifi_status():
         for line in output.splitlines():
             if line.startswith("ssid="):
                 result["ssid"] = line[len("ssid="):].strip()
+            elif line.startswith("wpa_state="):
+                result["wpa_state"] = line[len("wpa_state="):].strip()
             elif line.startswith("ip_address="):
                 result["ip_address"] = line[len("ip_address="):].strip()
             elif line.startswith("address="):
@@ -946,11 +948,25 @@ def write_wifi(ssid, psk):
     log("wifi credentials written for ssid={!r}".format(ssid))
 
 
-def wait_for_wifi(timeout=45):
-    """Poll wpa_supplicant until association completes. True if it did."""
+def wpa_escape_ssid(ssid):
+    """ssid the way wpa_cli prints it: non-printable bytes become \\xNN."""
+    raw = ssid.encode("utf-8") if isinstance(ssid, type(u"")) else ssid
+    return "".join(chr(b) if 0x20 <= b <= 0x7E else "\\x{:02x}".format(b)
+                   for b in bytearray(raw))
+
+
+def wait_for_wifi(ssid, timeout=45):
+    """Poll wpa_supplicant until it has joined ssid. True if it did.
+
+    An ip_address alone proves nothing: it is the interface's address, which
+    outlives the previous association while the new one is still failing.
+    """
+    expected = wpa_escape_ssid(ssid)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if (get_wifi_status() or {}).get("ip_address"):
+        status = get_wifi_status() or {}
+        if (status.get("wpa_state") == "COMPLETED" and status.get("ip_address")
+                and status.get("ssid") == expected.strip()):
             return True
         time.sleep(3)
     return False
@@ -1558,7 +1574,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
             fail([str(e)])
             return
 
-        connected = wait_for_wifi()
+        connected = wait_for_wifi(ssid)
         ip_address = (get_wifi_status() or {}).get("ip_address", "")
 
         if connected:
