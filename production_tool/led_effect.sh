@@ -190,7 +190,7 @@ cmd_blink() {
 }
 
 case "${1:-rainbow}" in
-    rainbow) shift; cmd_rainbow "$@" ;;
+    rainbow) [ $# -gt 0 ] && shift; cmd_rainbow "$@" ;;
     pulse)   shift; cmd_pulse   "$@" ;;
     blink)   shift; cmd_blink   "$@" ;;
     set)     led_rgb "${2:-0}" "${3:-0}" "${4:-0}" ;;
