@@ -21,6 +21,63 @@ import collections
 import re
 import threading
 import datetime
+import signal
+try:
+    import ctypes
+except Exception:
+    ctypes = None
+
+_CLOCK_MONOTONIC = 1
+_librt = None
+if ctypes is not None:
+    try:
+        class _Timespec(ctypes.Structure):
+            _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+        for _lib_name in ("libc.so", "libc.so.6", "librt.so.1"):
+            try:
+                _lib = ctypes.CDLL(_lib_name)
+                if hasattr(_lib, "clock_gettime"):
+                    _lib.clock_gettime.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
+                    _lib.clock_gettime.restype = ctypes.c_int
+                    _librt = _lib
+                    break
+            except Exception:
+                pass
+    except Exception:
+        _librt = None
+
+def monotonic_time():
+    """Return monotonic seconds unaffected by NTP/SNTP wall-clock steps."""
+    if hasattr(time, "monotonic"):
+        return time.monotonic()
+    if _librt is not None:
+        try:
+            ts = _Timespec()
+            if _librt.clock_gettime(_CLOCK_MONOTONIC, ctypes.byref(ts)) == 0:
+                return ts.tv_sec + ts.tv_nsec * 1e-9
+        except Exception:
+            pass
+    try:
+        with open("/proc/uptime", "r") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return time.time()
+
+_shutdown_event = threading.Event()
+_shutdown_signal = [None]
+
+def _on_shutdown_signal(signum, _frame):
+    # Runs on the main thread between two bytecodes, possibly while that same
+    # thread holds _log_lock or an Event's internal lock. None of those are
+    # reentrant, so only record the signal; _shutdown_watcher does the rest.
+    _shutdown_signal[0] = signum
+
+def _shutdown_watcher(command_event):
+    while _shutdown_signal[0] is None:
+        time.sleep(0.2)
+    _shutdown_event.set()
+    command_event.set()
+    log("Received signal {} - shutting down".format(_shutdown_signal[0]))
 
 CONFIG_PATH = "/data/local/config.json"
 LOG_PATH    = "/data/local/mqtt_bridge.log"
@@ -63,6 +120,8 @@ def led_read():
 _log_file = None
 _serial_log_file = None
 _status = {}
+_log_lock = threading.Lock()
+_status_lock = threading.Lock()
 
 def _rotate_if_needed(file_obj, path):
     """Roll path over to path+'.1' once it reaches LOG_MAX_BYTES.
@@ -91,33 +150,54 @@ def log(msg):
     ts = now_str()
     line = "[{}] {}\n".format(ts, msg)
     global _log_file
-    if _log_file:
-        _log_file = _rotate_if_needed(_log_file, LOG_PATH)
-    if _log_file:
-        try:
-            _log_file.write(line)
-            _log_file.flush()
-        except Exception:
-            pass
-    else:
-        sys.stderr.write(line)
-        sys.stderr.flush()
+    with _log_lock:
+        if _log_file:
+            _log_file = _rotate_if_needed(_log_file, LOG_PATH)
+        if _log_file:
+            try:
+                _log_file.write(line)
+                _log_file.flush()
+            except Exception:
+                pass
+        else:
+            sys.stderr.write(line)
+            sys.stderr.flush()
 
 def serial_log(direction, data):
     global _serial_log_file
-    if not _serial_log_file:
-        return
-    _serial_log_file = _rotate_if_needed(_serial_log_file, SERIAL_LOG_PATH)
-    if not _serial_log_file:
-        return
     if isinstance(data, bytes):
         data = data.decode("ascii", "replace")
     ts = now_str()
     try:
-        _serial_log_file.write("[{}] {} {}\n".format(ts, direction, data.rstrip("\r\n")))
-        _serial_log_file.flush()
-    except Exception:
-        pass
+        line = "[{}] {} {}\n".format(ts, direction, data.rstrip("\r\n"))
+    except UnicodeError:
+        # Python 2 can't format the binary parts of an SKSENDTO exchange into
+        # a byte string. Skip the line: logging must never break serial I/O.
+        return
+    with _log_lock:
+        if not _serial_log_file:
+            return
+        _serial_log_file = _rotate_if_needed(_serial_log_file, SERIAL_LOG_PATH)
+        if not _serial_log_file:
+            return
+        try:
+            _serial_log_file.write(line)
+            _serial_log_file.flush()
+        except Exception:
+            pass
+
+def close_logs():
+    global _log_file, _serial_log_file
+    with _log_lock:
+        for fobj in (_log_file, _serial_log_file):
+            if fobj:
+                try:
+                    fobj.flush()
+                    fobj.close()
+                except Exception:
+                    pass
+        _log_file = None
+        _serial_log_file = None
 
 def load_config():
     with open(CONFIG_PATH) as f:
@@ -176,20 +256,24 @@ def now_str():
 
 def write_status(**kwargs):
     global _status
-    _status.update(kwargs)
-    _status["updated_at"] = now_str()
-    tmp_path = STATUS_PATH + ".tmp"
-    try:
-        with open(tmp_path, "w") as f:
-            json.dump(_status, f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.rename(tmp_path, STATUS_PATH)
-    except Exception as e:
-        log("status write failed: {}".format(e))
+    err = None
+    with _status_lock:
+        _status.update(kwargs)
+        _status["updated_at"] = now_str()
+        tmp_path = STATUS_PATH + ".tmp"
         try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+            with open(tmp_path, "w") as f:
+                json.dump(_status, f, indent=2, sort_keys=True)
+                f.write("\n")
+            os.rename(tmp_path, STATUS_PATH)
+        except Exception as e:
+            err = e
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+    if err is not None:
+        log("status write failed: {}".format(err))
 
 def epcs_to_hex(epcs):
     return ["0x{:02X}".format(epc) for epc in epcs]
@@ -260,19 +344,28 @@ def open_serial(port, baud=115200):
     termios.tcflush(fd, termios.TCIOFLUSH)
     return fd
 
+SERIAL_LINE_MAX_BYTES = 4096
+
 def serial_write(fd, data):
     serial_log("TX", data)
-    if isinstance(data, bytes):
-        os.write(fd, data)
-    else:
-        os.write(fd, data.encode("ascii"))
+    raw = data if isinstance(data, bytes) else data.encode("ascii")
+    sent = 0
+    total = len(raw)
+    while sent < total:
+        n = os.write(fd, raw[sent:])
+        if n <= 0:
+            raise IOError("Serial short/zero write")
+        sent += n
 
 def serial_readline(fd, timeout=10):
-    """Read one CRLF-terminated line; return decoded str or None on timeout."""
+    """Read one CRLF-terminated line; return decoded str or None on timeout.
+
+    Raises IOError if the port hangs up.
+    """
     buf = b""
-    deadline = time.time() + timeout
+    deadline = monotonic_time() + timeout
     while True:
-        remaining = deadline - time.time()
+        remaining = deadline - monotonic_time()
         if remaining <= 0:
             break
         r, _, _ = select.select([fd], [], [], min(remaining, 0.5))
@@ -280,16 +373,22 @@ def serial_readline(fd, timeout=10):
             continue
         ch = os.read(fd, 1)
         if not ch:
-            continue
-        buf += ch
+            # Not a timeout: every caller retries on None straight away, and
+            # select() keeps reporting a hung-up fd as readable. Raising
+            # hands over to the callers' delayed reconnect path instead.
+            raise IOError("Serial EOF (port hung up)")
+        if len(buf) < SERIAL_LINE_MAX_BYTES:
+            buf += ch
         if buf.endswith(b"\r\n"):
             line = buf[:-2].decode("ascii", errors="replace")
             serial_log("RX", line)
             return line
+        if len(buf) >= SERIAL_LINE_MAX_BYTES:
+            log("Serial line exceeded {} bytes without CRLF; discarding".format(SERIAL_LINE_MAX_BYTES))
+            serial_log("RX_TRUNC", buf[:256].decode("ascii", errors="replace"))
+            return None
     if buf:
-        line = buf.decode("ascii", errors="replace")
-        serial_log("RX", line)
-        return line
+        serial_log("RX_PARTIAL", buf.decode("ascii", errors="replace"))
     return None
 
 def _led_blink(stop_event, colors, interval=0.2):
@@ -310,10 +409,10 @@ def skcommand(fd, cmd, timeout=10):
 
     serial_write(fd, cmd + "\r\n")
     lines = []
-    deadline = time.time() + timeout
+    deadline = monotonic_time() + timeout
     try:
-        while time.time() < deadline:
-            line = serial_readline(fd, timeout=max(0.5, deadline - time.time()))
+        while monotonic_time() < deadline:
+            line = serial_readline(fd, timeout=max(0.5, deadline - monotonic_time()))
             if line is None:
                 break
             lines.append(line)
@@ -344,15 +443,58 @@ TUNING_DEFAULTS = collections.OrderedDict([
     ("max_consecutive_timeouts",  3),    # silent polls before forcing a rejoin
     ("wisun_retry_delay",         60),   # seconds between failed join attempts
 ])
+# Must match TUNING_RANGES in config_server.py: anything narrower here would
+# silently override a value the Web UI accepted and still displays.
+TUNING_BOUNDS = {
+    "scan_duration_start":       (2, 14),
+    "scan_duration_max":         (2, 14),
+    "join_timeout":              (10, 600),
+    "response_timeout":          (3, 120),
+    "property_map_max_retries":  (1, 10),
+    "property_map_retry_delay":  (0, 120),
+    "request_interval_ms":       (0, 10000),
+    "max_consecutive_timeouts":  (1, 50),
+    "wisun_retry_delay":         (10, 3600),
+}
 TUNING = dict(TUNING_DEFAULTS)
+
+def _safe_int(val, default, min_val=None, max_val=None, name=""):
+    if isinstance(val, bool):
+        log("Invalid {} (bool) in config - falling back to {}".format(name, default))
+        return default
+    try:
+        num = int(val)
+    except Exception:
+        log("Invalid {} in config - falling back to {}".format(name, default))
+        return default
+    if min_val is not None and num < min_val:
+        log("{}={} below minimum {} - clamping".format(name, num, min_val))
+        num = min_val
+    if max_val is not None and num > max_val:
+        log("{}={} above maximum {} - clamping".format(name, num, max_val))
+        num = max_val
+    return num
+
+def _sanitize_device_id(raw_id):
+    # json.load() yields unicode on Python 2, where str() would raise
+    # UnicodeEncodeError on the very non-ASCII ids this is meant to fix.
+    text = raw_id if isinstance(raw_id, type(u"")) else str(raw_id or "")
+    cleaned = str(re.sub(r"[^A-Za-z0-9_-]", "_", text.strip()))
+    if not cleaned:
+        log("Invalid device_id {!r} - falling back to cubej1".format(raw_id))
+        return "cubej1"
+    if cleaned != text:
+        log("Sanitized device_id {!r} -> {!r}".format(raw_id, cleaned))
+    return cleaned
 
 def apply_tuning(cfg):
     for key, default in TUNING_DEFAULTS.items():
-        try:
-            TUNING[key] = int(cfg.get(key, default))
-        except Exception:
-            log("Invalid {} in config - falling back to {}".format(key, default))
-            TUNING[key] = default
+        lo, hi = TUNING_BOUNDS[key]
+        TUNING[key] = _safe_int(cfg.get(key, default), default, lo, hi, key)
+    if TUNING["scan_duration_start"] > TUNING["scan_duration_max"]:
+        log("scan_duration_start ({}) > scan_duration_max ({}) - clamping start".format(
+            TUNING["scan_duration_start"], TUNING["scan_duration_max"]))
+        TUNING["scan_duration_start"] = TUNING["scan_duration_max"]
     non_default = dict((k, v) for k, v in TUNING.items() if v != TUNING_DEFAULTS[k])
     if non_default:
         log("Tuning overrides: {}".format(non_default))
@@ -376,8 +518,12 @@ def skscan(fd):
         pan_list  = []
         current   = {}
         scan_done = False
-        deadline  = time.time() + duration
-        while time.time() < deadline:
+        # SKSCAN's duration is an exponent: 9.6ms * (2^duration + 1) per
+        # channel. The FFFFFFFF mask can cover up to 28 channels; assume all of
+        # them, since EVENT 22 ends the wait early when there are fewer.
+        scan_timeout = max(10, int(0.01 * ((1 << duration) + 1) * 28) + 5)
+        deadline  = monotonic_time() + scan_timeout
+        while monotonic_time() < deadline:
             line = serial_readline(fd, timeout=2)
             if line is None:
                 continue
@@ -396,7 +542,12 @@ def skscan(fd):
 
         if pan_list:
             log("SKSCAN found {} PAN(s), selecting best LQI".format(len(pan_list)))
-            pan_list.sort(key=lambda p: int(p.get("LQI", "0"), 16), reverse=True)
+            def _parse_lqi(p):
+                try:
+                    return int(p.get("LQI", "0"), 16)
+                except (ValueError, TypeError):
+                    return 0
+            pan_list.sort(key=_parse_lqi, reverse=True)
             return pan_list[0]
 
         log("SKSCAN no PAN found, retrying with longer duration")
@@ -411,8 +562,8 @@ def skll64(fd, mac):
     and validated. Returns the candidate string or None on timeout.
     """
     serial_write(fd, "SKLL64 {}\r\n".format(mac))
-    deadline = time.time() + 10
-    while time.time() < deadline:
+    deadline = monotonic_time() + 10
+    while monotonic_time() < deadline:
         line = serial_readline(fd, timeout=2)
         if not line:
             continue
@@ -490,8 +641,10 @@ def join_pan(fd, pan):
         raise RuntimeError("SKLL64 failed")
     log("Meter IPv6: {}".format(ipv6))
 
-    skcommand(fd, "SKSREG S2 {}".format(channel))
-    skcommand(fd, "SKSREG S3 {}".format(pan_id))
+    for reg_cmd in ("SKSREG S2 {}".format(channel), "SKSREG S3 {}".format(pan_id)):
+        resp = skcommand(fd, reg_cmd)
+        if any(r.startswith("FAIL") for r in resp):
+            raise RuntimeError("{} failed: {}".format(reg_cmd, resp))
 
     log("SKJOIN {}".format(ipv6))
     serial_write(fd, "SKJOIN {}\r\n".format(ipv6))
@@ -503,8 +656,8 @@ def join_pan(fd, pan):
     t.daemon = True
     t.start()
     try:
-        deadline = time.time() + TUNING["join_timeout"]
-        while time.time() < deadline:
+        deadline = monotonic_time() + TUNING["join_timeout"]
+        while monotonic_time() < deadline:
             line = serial_readline(fd, timeout=2)
             if line is None:
                 continue
@@ -523,17 +676,25 @@ def join_pan(fd, pan):
 def wisun_connect(fd, br_id, br_pwd):
     """Full SKSTACK-IP join sequence. Returns IPv6 address of meter."""
     log("SKRESET")
-    skcommand(fd, "SKRESET", timeout=5)
+    resp = skcommand(fd, "SKRESET", timeout=5)
+    if any(r.startswith("FAIL") for r in resp):
+        log("Warning: SKRESET returned FAIL: {}".format(resp))
     time.sleep(1)
 
     log("SKSETPWD")
-    skcommand(fd, "SKSETPWD C {}".format(br_pwd))
+    resp = skcommand(fd, "SKSETPWD C {}".format(br_pwd))
+    if any(r.startswith("FAIL") for r in resp):
+        raise RuntimeError("SKSETPWD failed: {}".format(resp))
 
     log("SKSETRBID")
-    skcommand(fd, "SKSETRBID {}".format(br_id))
+    resp = skcommand(fd, "SKSETRBID {}".format(br_id))
+    if any(r.startswith("FAIL") for r in resp):
+        raise RuntimeError("SKSETRBID failed: {}".format(resp))
 
     # Force ASCII-hex ERXUDP payload format so parser stays stable.
-    skcommand(fd, "WOPT 1")
+    resp = skcommand(fd, "WOPT 1")
+    if any(r.startswith("FAIL") for r in resp):
+        log("Warning: WOPT 1 returned FAIL: {}".format(resp))
 
     # A scan costs 30-60s (more when it retries) and the meter isn't going
     # to move, so the last PAN that worked is tried first. Anything that
@@ -625,10 +786,10 @@ def parse_property_map(edt):
     prop_map = edt[1:]
     result = set()
     if count < 16:
-        for epc in prop_map:
+        for epc in prop_map[:count]:
             result.add(epc)
     else:
-        for i, b in enumerate(prop_map):
+        for i, b in enumerate(prop_map[:16]):
             for bit in range(8):
                 if b & (1 << bit):
                     result.add(((bit + 0x08) << 4) + i)
@@ -748,9 +909,11 @@ def decode_measurements(props):
                     0x0A: 10.0, 0x0B: 100.0, 0x0C: 1000.0, 0x0D: 10000.0}
         result["unit_kwh"] = unit_map.get(unit_byte, 1.0)
 
-    # E7: instantaneous power W (4-byte signed)
+    # E7: instantaneous power W (4-byte signed; 0x7FFFFFFE/0x7FFFFFFF = no data/overflow)
     if 0xE7 in props and len(props[0xE7]) >= 4:
-        result["power_w"] = struct.unpack(">i", bytes(props[0xE7][:4]))[0]
+        power_raw = struct.unpack(">i", bytes(props[0xE7][:4]))[0]
+        if power_raw not in (0x7FFFFFFE, 0x7FFFFFFF):
+            result["power_w"] = power_raw
 
     # E0: cumulative forward kWh (4-byte unsigned × coeff × unit)
     if 0xE0 in props and len(props[0xE0]) >= 4:
@@ -760,11 +923,13 @@ def decode_measurements(props):
     if 0xE3 in props and len(props[0xE3]) >= 4:
         result["energy_reverse_raw"] = struct.unpack(">I", bytes(props[0xE3][:4]))[0]
 
-    # E8: instantaneous current R,T phase (2×signed short, 0.1A)
+    # E8: instantaneous current R,T phase (2×signed short, 0.1A; 0x7FFE/0x7FFF = no data/overflow)
     if 0xE8 in props and len(props[0xE8]) >= 4:
         r, t = struct.unpack(">hh", bytes(props[0xE8][:4]))
-        result["current_r_a"] = r / 10.0
-        result["current_t_a"] = t / 10.0
+        if r not in (0x7FFE, 0x7FFF):
+            result["current_r_a"] = r / 10.0
+        if t not in (0x7FFE, 0x7FFF):
+            result["current_t_a"] = t / 10.0
 
     # D0: one-minute measured cumulative energy
     if 0xD0 in props and len(props[0xD0]) >= 15:
@@ -786,20 +951,22 @@ def decode_measurements(props):
 
     return result
 
+INVALID_CUMULATIVE_ENERGY = (None, MISSING_CUMULATIVE_ENERGY, 0xFFFFFFFF)
+
 def apply_energy_scale(measurements, coeff, unit_kwh):
     c = measurements.get("coefficient", coeff)
     u = measurements.get("unit_kwh", unit_kwh)
-    if "energy_forward_raw" in measurements:
+    if measurements.get("energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["energy_forward_kwh"] = measurements["energy_forward_raw"] * c * u
-    if "energy_reverse_raw" in measurements:
+    if measurements.get("energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["energy_reverse_kwh"] = measurements["energy_reverse_raw"] * c * u
-    if measurements.get("one_minute_energy_forward_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("one_minute_energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["one_minute_energy_forward_kwh"] = measurements["one_minute_energy_forward_raw"] * c * u
-    if measurements.get("one_minute_energy_reverse_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("one_minute_energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["one_minute_energy_reverse_kwh"] = measurements["one_minute_energy_reverse_raw"] * c * u
-    if measurements.get("fixed_time_energy_forward_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("fixed_time_energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["fixed_time_energy_forward_kwh"] = measurements["fixed_time_energy_forward_raw"] * c * u
-    if measurements.get("fixed_time_energy_reverse_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("fixed_time_energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["fixed_time_energy_reverse_kwh"] = measurements["fixed_time_energy_reverse_raw"] * c * u
     return measurements
 
@@ -977,9 +1144,9 @@ def read_erxudp(fd, timeout=15, expected_tid=None):
     current one, e.g. a stale property-map reply consumed by the next
     measurement poll.
     """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        line = serial_readline(fd, timeout=max(0.5, deadline - time.time()))
+    deadline = monotonic_time() + timeout
+    while monotonic_time() < deadline:
+        line = serial_readline(fd, timeout=max(0.5, deadline - monotonic_time()))
         if line is None:
             continue
         if line.startswith("ERXUDP"):
@@ -987,14 +1154,24 @@ def read_erxudp(fd, timeout=15, expected_tid=None):
             # Tail fields are stable: ... <secured> <side> <datalen> <data>
             if len(parts) >= 10:
                 hex_data = parts[-1].strip()
-                if not hex_data.startswith("1081"):
+                if not hex_data.upper().startswith("1081"):
+                    continue
+                try:
+                    expected_len = int(parts[-2], 16)
+                except ValueError:
+                    # {!r}: a garbled line is non-ASCII, which "{}" rejects on Python 2.
+                    log("ERXUDP invalid datalen field: {!r}".format(parts[-2]))
                     continue
                 try:
                     frame = bytearray(binascii.unhexlify(hex_data))
                 except Exception as e:
                     log("ERXUDP hex decode error: {}".format(e))
                     continue
-                if expected_tid is not None and len(frame) >= 4:
+                if len(frame) < 12 or len(frame) != expected_len:
+                    log("ERXUDP frame length mismatch (got {}, expected {}) - ignoring".format(
+                        len(frame), expected_len))
+                    continue
+                if expected_tid is not None:
                     frame_tid = struct.unpack(">H", bytes(frame[2:4]))[0]
                     if frame_tid != expected_tid:
                         log("ERXUDP TID mismatch (got {:04X}, expected {:04X}) - ignoring stale response".format(
@@ -1019,12 +1196,21 @@ def _encode_remaining(n):
             break
     return buf
 
+_TEXT_TYPE = type(u"")
+
+def _to_utf8_bytes(s):
+    if isinstance(s, _TEXT_TYPE):
+        return s.encode("utf-8")
+    return s
+
 def _encode_str(s):
-    b = s.encode("utf-8")
+    b = _to_utf8_bytes(s)
     return struct.pack(">H", len(b)) + b
 
 MQTT_OUT_QUEUE_MAX = 200
+PING_INTERVAL = 25
 PING_RESPONSE_TIMEOUT = 20
+MQTT_SEND_TIMEOUT = 15
 
 def _byte_at(buf, index):
     b = buf[index]
@@ -1046,11 +1232,14 @@ class MQTTClient(object):
         self.on_message    = on_message
         self.sock      = None
         self._out_queue = collections.deque()
+        self._queue_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._stopping = False
         self._packet_id = 0
         # Set when a PINGREQ has gone out and its PINGRESP is still
         # outstanding; cleared by the receive thread.
         self._pending_ping_since = None
+        self._last_ping_sent = 0.0
 
     def start(self):
         """Connect in the background and keep reconnecting on failure.
@@ -1065,7 +1254,7 @@ class MQTTClient(object):
         t.start()
 
     def _keepalive_loop(self):
-        while True:
+        while not self._stopping:
             if self.sock is None:
                 try:
                     self.connect()
@@ -1075,106 +1264,135 @@ class MQTTClient(object):
                                  last_error="MQTT connect failed: {}".format(e))
                     time.sleep(15)
                     continue
+            else:
+                now = monotonic_time()
+                if (self._pending_ping_since is not None and
+                        now - self._pending_ping_since > PING_RESPONSE_TIMEOUT):
+                    self._drop_connection("PINGRESP timeout ({}s)".format(PING_RESPONSE_TIMEOUT),
+                                          expected_sock=self.sock)
+                    continue
+                if now - self._last_ping_sent >= PING_INTERVAL:
+                    self.ping()
+                    self._last_ping_sent = monotonic_time()
             time.sleep(5)
 
-    def _drop_connection(self, reason):
+    def _drop_connection(self, reason, expected_sock=None):
+        sock = self.sock
+        if expected_sock is not None and sock is not expected_sock:
+            return
+        if sock is None:
+            return
+        self.sock = None
+        self._pending_ping_since = None
         log("MQTT connection dropped: {}".format(reason))
         write_status(mqtt_connected=False,
                      last_error="MQTT error: {}".format(reason))
         try:
-            if self.sock:
-                self.sock.close()
+            sock.close()
         except Exception:
             pass
-        self.sock = None
 
     def _queue(self, topic, payload, retain):
-        self._out_queue.append((topic, payload, retain))
-        while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
-            self._out_queue.popleft()
+        with self._queue_lock:
+            self._out_queue.append((topic, payload, retain))
+            while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
+                self._out_queue.popleft()
 
     def connect(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(30)
-        # Enable TCP keepalive where available
+        s = socket.create_connection((self.host, self.port), timeout=30)
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            # platform-specific options
-            for opt_name, opt_val in (('TCP_KEEPIDLE', 60), ('TCP_KEEPINTVL', 10), ('TCP_KEEPCNT', 3)):
-                if hasattr(socket, opt_name):
-                    try:
-                        s.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt_name), opt_val)
-                    except Exception:
-                        pass
+            # Enable TCP keepalive where available
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                # platform-specific options
+                for opt_name, opt_val in (('TCP_KEEPIDLE', 60), ('TCP_KEEPINTVL', 10), ('TCP_KEEPCNT', 3)):
+                    if hasattr(socket, opt_name):
+                        try:
+                            s.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt_name), opt_val)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+            flags = 0x02  # clean session
+            if self.username:
+                flags |= 0x80
+                if self.password:
+                    flags |= 0x40
+            if self.will_topic:
+                flags |= 0x04
+                if self.will_retain:
+                    flags |= 0x20
+
+            var_hdr = (b"\x00\x04MQTT"
+                       + b"\x04"
+                       + struct.pack("B", flags)
+                       + b"\x00\x3C")   # keep-alive 60s
+
+            # Payload order per MQTT 3.1.1 spec: client id, then will
+            # topic/message (if the will flag is set), then user/password.
+            payload = _encode_str(self.client_id)
+            if self.will_topic:
+                payload += _encode_str(self.will_topic)
+                payload += _encode_str(self.will_payload or "")
+            if self.username:
+                payload += _encode_str(self.username)
+                if self.password:
+                    payload += _encode_str(self.password)
+
+            remaining = var_hdr + payload
+            pkt = b"\x10" + _encode_remaining(len(remaining)) + remaining
+            s.sendall(pkt)
+
+            # read CONNACK
+            s.settimeout(10)
+            ack = b""
+            while len(ack) < 4:
+                chunk = s.recv(4 - len(ack))
+                if not chunk:
+                    break
+                ack += chunk
+            s.settimeout(None)
+
+            if len(ack) < 4 or (ack[0] if isinstance(ack[0], int) else ord(ack[0])) != 0x20:
+                raise RuntimeError("MQTT: bad CONNACK ({})".format(binascii.hexlify(ack)))
+            rc = ack[3] if isinstance(ack[3], int) else ord(ack[3])
+            if rc != 0:
+                raise RuntimeError("MQTT: connection refused code {}".format(rc))
         except Exception:
-            pass
-
-        s.connect((self.host, self.port))
-
-        flags = 0x02  # clean session
-        if self.username: flags |= 0x80
-        if self.password: flags |= 0x40
-        if self.will_topic:
-            flags |= 0x04
-            if self.will_retain:
-                flags |= 0x20
-
-        var_hdr = (b"\x00\x04MQTT"
-                   + b"\x04"
-                   + struct.pack("B", flags)
-                   + b"\x00\x3C")   # keep-alive 60s
-
-        # Payload order per MQTT 3.1.1 spec: client id, then will
-        # topic/message (if the will flag is set), then user/password.
-        payload = _encode_str(self.client_id)
-        if self.will_topic:
-            payload += _encode_str(self.will_topic)
-            payload += _encode_str(self.will_payload or "")
-        if self.username: payload += _encode_str(self.username)
-        if self.password: payload += _encode_str(self.password)
-
-        remaining = var_hdr + payload
-        pkt = b"\x10" + _encode_remaining(len(remaining)) + remaining
-        s.sendall(pkt)
-
-        # read CONNACK
-        s.settimeout(10)
-        ack = b""
-        while len(ack) < 4:
-            chunk = s.recv(4 - len(ack))
-            if not chunk:
-                break
-            ack += chunk
-        s.settimeout(None)
-
-        if len(ack) < 4 or (ack[0] if isinstance(ack[0], int) else ord(ack[0])) != 0x20:
-            raise RuntimeError("MQTT: bad CONNACK ({})".format(binascii.hexlify(ack)))
-        rc = ack[3] if isinstance(ack[3], int) else ord(ack[3])
-        if rc != 0:
-            raise RuntimeError("MQTT: connection refused code {}".format(rc))
+            try:
+                s.close()
+            except Exception:
+                pass
+            raise
 
         self.sock = s
         self._pending_ping_since = None
+        self._last_ping_sent = monotonic_time()
         log("MQTT connected to {}:{}".format(self.host, self.port))
         write_status(mqtt_connected=True,
                      mqtt_host=self.host,
                      mqtt_port=self.port,
                      last_error="")
 
-        # The receive thread is bound to this specific socket, so a later
-        # reconnect's thread can never race the old one over self.sock.
-        rx = threading.Thread(target=self._recv_loop, args=(s,))
-        rx.daemon = True
-        rx.start()
+        try:
+            # The receive thread is bound to this specific socket, so a later
+            # reconnect's thread can never race the old one over self.sock.
+            rx = threading.Thread(target=self._recv_loop, args=(s,))
+            rx.daemon = True
+            rx.start()
 
-        self._subscribe_all()
+            self._subscribe_all()
 
-        # Republish "online" on every (re)connect - the broker only sends
-        # our will message ("offline") on an ungraceful disconnect, so the
-        # retained availability topic must be refreshed back to "online"
-        # each time we successfully reconnect.
-        if self.will_topic:
-            self.publish(self.will_topic, "online", retain=True)
+            # Republish "online" on every (re)connect - the broker only sends
+            # our will message ("offline") on an ungraceful disconnect, so the
+            # retained availability topic must be refreshed back to "online"
+            # each time we successfully reconnect.
+            if self.will_topic:
+                self.publish(self.will_topic, "online", retain=True)
+        except Exception as e:
+            self._drop_connection(e, expected_sock=s)
+            raise
 
         # flush any queued messages
         try:
@@ -1185,43 +1403,83 @@ class MQTTClient(object):
     def _make_pkt(self, topic, payload, retain=False):
         if isinstance(payload, dict):
             payload = json.dumps(payload, separators=(",", ":"))
-        topic_b = topic.encode("utf-8")
-        payload_b = payload.encode("utf-8") if isinstance(payload, str) else payload
+        topic_b = _to_utf8_bytes(topic)
+        payload_b = _to_utf8_bytes(payload)
         fixed = 0x30 | (0x01 if retain else 0x00)
         var_hdr = struct.pack(">H", len(topic_b)) + topic_b
         remaining = var_hdr + payload_b
         return struct.pack("B", fixed) + _encode_remaining(len(remaining)) + remaining
 
-    def _send_raw(self, pkt):
+    def _send_raw(self, pkt, sock=None):
         # Serialized: the connect thread publishes "online"/flushes the queue
         # while the main loop may be publishing measurements, and two
         # interleaved sendall() calls would corrupt the packet stream.
-        sock = self.sock
+        if sock is None:
+            sock = self.sock
         if not sock:
             raise RuntimeError("MQTT: not connected")
         with self._send_lock:
-            sock.sendall(pkt)
+            sent = 0
+            total = len(pkt)
+            deadline = monotonic_time() + MQTT_SEND_TIMEOUT
+            while sent < total:
+                remaining = deadline - monotonic_time()
+                if remaining <= 0:
+                    raise socket.timeout("MQTT send timeout")
+                _, writable, _ = select.select([], [sock], [], remaining)
+                if not writable:
+                    raise socket.timeout("MQTT send timeout")
+                n = sock.send(pkt[sent:])
+                if n <= 0:
+                    raise RuntimeError("MQTT: socket closed during send")
+                sent += n
 
     def publish(self, topic, payload, retain=False):
-        if not self.sock:
+        sock = self.sock
+        if not sock:
             self._queue(topic, payload, retain)
             return
         try:
-            self._send_raw(self._make_pkt(topic, payload, retain))
+            self._send_raw(self._make_pkt(topic, payload, retain), sock=sock)
         except Exception as e:
             log("MQTT publish error: {}".format(e))
-            self._drop_connection(e)
+            self._drop_connection(e, expected_sock=sock)
             self._queue(topic, payload, retain)
 
     def _flush_queue(self):
-        while self._out_queue and self.sock:
-            topic, payload, retain = self._out_queue[0]
+        while self.sock and not self._stopping:
+            with self._queue_lock:
+                if not self._out_queue:
+                    break
+                item = self._out_queue.popleft()
+            topic, payload, retain = item
             try:
                 self._send_raw(self._make_pkt(topic, payload, retain))
-                self._out_queue.popleft()
             except Exception as e:
+                with self._queue_lock:
+                    self._out_queue.appendleft(item)
+                    while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
+                        self._out_queue.pop()
                 log("MQTT queued publish failed: {}".format(e))
                 break
+
+    def disconnect(self):
+        """Gracefully publish offline availability, send MQTT DISCONNECT, and close socket."""
+        self._stopping = True
+        sock = self.sock
+        if not sock:
+            return
+        try:
+            if self.will_topic:
+                self._send_raw(self._make_pkt(self.will_topic, self.will_payload or "offline", retain=self.will_retain))
+            self._send_raw(b"\xE0\x00")
+        except Exception as e:
+            log("MQTT graceful disconnect error: {}".format(e))
+        try:
+            sock.close()
+        except Exception:
+            pass
+        self.sock = None
 
     def _subscribe_all(self):
         if not self.subscriptions:
@@ -1285,7 +1543,7 @@ class MQTTClient(object):
             log("MQTT receive error: {}".format(e))
         # A connection we already tore down elsewhere must not be reported twice.
         if self.sock is sock:
-            self._drop_connection("connection closed by broker")
+            self._drop_connection("connection closed by broker", expected_sock=sock)
 
     def _dispatch_publish(self, first_byte, body):
         if len(body) < 2:
@@ -1297,6 +1555,8 @@ class MQTTClient(object):
         topic = body[2:pos].decode("utf-8", "replace")
         if (first_byte >> 1) & 0x03:
             pos += 2   # packet identifier; only present above QoS 0
+            if len(body) < pos:
+                return
         payload = body[pos:].decode("utf-8", "replace")
         if not self.on_message:
             return
@@ -1306,19 +1566,21 @@ class MQTTClient(object):
             log("MQTT on_message error: {}".format(e))
 
     def ping(self):
-        if not self.sock:
+        sock = self.sock
+        if not sock:
             return
         if (self._pending_ping_since is not None and
-                time.time() - self._pending_ping_since > PING_RESPONSE_TIMEOUT):
-            self._drop_connection("PINGRESP timeout ({}s)".format(PING_RESPONSE_TIMEOUT))
+                monotonic_time() - self._pending_ping_since > PING_RESPONSE_TIMEOUT):
+            self._drop_connection("PINGRESP timeout ({}s)".format(PING_RESPONSE_TIMEOUT),
+                                  expected_sock=sock)
             return
         try:
-            self._send_raw(b"\xC0\x00")
+            self._send_raw(b"\xC0\x00", sock=sock)
             if self._pending_ping_since is None:
-                self._pending_ping_since = time.time()
+                self._pending_ping_since = monotonic_time()
         except Exception as e:
             log("MQTT ping error: {}".format(e))
-            self._drop_connection(e)
+            self._drop_connection(e, expected_sock=sock)
 
 # ---------------------------------------------------------------------------
 # Home Assistant MQTT auto-discovery
@@ -1518,13 +1780,15 @@ def wait_for_next_poll(poll_interval, command_queue, command_event, last_on_dema
     queued until the rate limit lets them through (or until the regular
     poll overtakes them, which serves the same data anyway).
     """
-    deadline = time.time() + poll_interval
-    while True:
+    deadline = monotonic_time() + poll_interval
+    while not _shutdown_event.is_set():
         # Cleared before looking at the queue, never after: a press landing
         # between the check and the clear would otherwise have its wakeup
         # swallowed and sit unserved until the next scheduled poll.
         command_event.clear()
-        now = time.time()
+        if _shutdown_event.is_set():
+            return None
+        now = monotonic_time()
         if command_queue:
             ready_at = last_on_demand[0] + ON_DEMAND_MIN_INTERVAL
             if now >= ready_at:
@@ -1595,16 +1859,17 @@ def main():
                  last_error="Loading configuration")
 
     cfg           = wait_for_config()
-    LOG_MAX_BYTES = int(cfg.get("log_max_bytes", LOG_MAX_BYTES))
+    LOG_MAX_BYTES = _safe_int(cfg.get("log_max_bytes", LOG_MAX_BYTES), LOG_MAX_BYTES,
+                              1024, 100 * 1024 * 1024, "log_max_bytes")
     br_id         = cfg["br_id"]
     br_pwd        = cfg["br_pwd"]
     ha_host       = cfg["mqtt_host"]
-    ha_port       = int(cfg.get("mqtt_port", 1883))
+    ha_port       = _safe_int(cfg.get("mqtt_port", 1883), 1883, 1, 65535, "mqtt_port")
     ha_user       = cfg.get("mqtt_user", "")
     ha_pass       = cfg.get("mqtt_pass", "")
-    device_id     = cfg.get("device_id", "cubej1")
-    serial_port   = cfg.get("serial_port", "/dev/ttyS1")
-    poll_interval = int(cfg.get("poll_interval", 60))
+    device_id     = _sanitize_device_id(cfg.get("device_id", "cubej1"))
+    serial_port   = cfg.get("serial_port", "/dev/ttyS1") or "/dev/ttyS1"
+    poll_interval = _safe_int(cfg.get("poll_interval", 60), 60, 30, 86400, "poll_interval")
     apply_tuning(cfg)
     PAN_CACHE_ENABLED = bool(cfg.get("pan_cache_enabled", PAN_CACHE_ENABLED))
     if not PAN_CACHE_ENABLED:
@@ -1641,6 +1906,15 @@ def main():
     # the meter can't serve without reaching into the loop's locals.
     command_queue = collections.deque()
     command_event = threading.Event()
+
+    watcher = threading.Thread(target=_shutdown_watcher, args=(command_event,))
+    watcher.daemon = True
+    watcher.start()
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_shutdown_signal)
+        except Exception:
+            pass
     poll_epcs_ref = [list(DEFAULT_EPCS)]
     last_on_demand = [0.0]
 
@@ -1659,21 +1933,44 @@ def main():
     publish_ha_discovery(mqtt, device_id)
     publish_bridge_status(mqtt, device_id)
 
-    # Open serial port
-    log("Opening serial {}".format(serial_port))
+    initial_led = led_read()
     fd = None
-    while True:
+    try:
+        # Open serial port
+        log("Opening serial {}".format(serial_port))
+        while not _shutdown_event.is_set():
+            try:
+                fd = open_serial(serial_port)
+                break
+            except Exception as e:
+                log("Serial open failed: {} - retry in 10s".format(e))
+                write_status(last_error="Serial open failed: {}".format(e))
+                _shutdown_event.wait(10)
+        if _shutdown_event.is_set() or fd is None:
+            return
+        _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
+                         command_queue, command_event, last_on_demand, poll_epcs_ref)
+    finally:
+        log("=== mqtt_bridge shutting down ===")
         try:
-            fd = open_serial(serial_port)
-            break
-        except Exception as e:
-            log("Serial open failed: {} - retry in 10s".format(e))
-            write_status(last_error="Serial open failed: {}".format(e))
-            time.sleep(10)
+            mqtt.disconnect()
+        except Exception:
+            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        led_rgb(*initial_led)
+        write_status(mqtt_connected=False, wisun_connected=False)
+        close_logs()
 
+
+def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
+                     command_queue, command_event, last_on_demand, poll_epcs_ref):
     # Wi-SUN join
     ipv6 = None
-    while True:
+    while not _shutdown_event.is_set():
         try:
             ipv6 = wisun_connect(fd, br_id, br_pwd)
             break
@@ -1681,7 +1978,9 @@ def main():
             log("Wi-SUN join failed: {} - retry in {}s".format(e, TUNING["wisun_retry_delay"]))
             write_status(wisun_connected=False,
                          last_error="Wi-SUN join failed: {}".format(e))
-            time.sleep(TUNING["wisun_retry_delay"])
+            _shutdown_event.wait(TUNING["wisun_retry_delay"])
+    if _shutdown_event.is_set() or ipv6 is None:
+        return
 
     log("Meter connected at {}".format(ipv6))
     write_status(wisun_connected=True,
@@ -1691,7 +1990,7 @@ def main():
     tid       = 1
     coeff     = 1
     unit_kwh  = 1.0
-    last_ping = time.time()
+    last_ping = monotonic_time()
     last_status_publish = 0
     consecutive_timeouts = 0
     static_values = {}
@@ -1704,7 +2003,7 @@ def main():
         sync_poll_epcs(mqtt, device_id, poll_epcs, poll_epcs_ref)
 
     next_action = None
-    while True:
+    while not _shutdown_event.is_set():
         try:
             if next_action:
                 epcs = resolve_button_epcs(next_action, poll_epcs)
@@ -1770,13 +2069,11 @@ def main():
                                  last_error="Wi-SUN reconnect failed: {}".format(e2))
                 consecutive_timeouts = 0
 
-            if time.time() - last_ping > 50:
-                mqtt.ping()
-                last_ping = time.time()
+            # Periodic PINGREQ / PINGRESP timeout is handled in MQTTClient._keepalive_loop.
 
-            if time.time() - last_status_publish > 60:
+            if monotonic_time() - last_status_publish > 60:
                 publish_bridge_status(mqtt, device_id)
-                last_status_publish = time.time()
+                last_status_publish = monotonic_time()
 
             next_action = wait_for_next_poll(poll_interval, command_queue,
                                              command_event, last_on_demand)
@@ -1789,10 +2086,11 @@ def main():
             next_action = None
             try:
                 publish_bridge_status(mqtt, device_id)
-                last_status_publish = time.time()
+                last_status_publish = monotonic_time()
             except Exception as e_pub:
                 log("Status publish failed: {}".format(e_pub))
-            time.sleep(30)
+            if _shutdown_event.wait(30):
+                break
             try:
                 ipv6, poll_epcs, static_values, tid = reconnect_wisun(
                     mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,

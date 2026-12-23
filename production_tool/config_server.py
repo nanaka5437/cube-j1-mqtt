@@ -10,6 +10,7 @@ from __future__ import print_function
 import base64
 import collections
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -243,8 +244,12 @@ def validate_config_values(cfg):
         # before a knob existed would otherwise coerce to 0 and be rejected
         # by that knob's range check, blocking every save until the user
         # filled in a field they never set.
+        raw_val = cfg.get(key, DEFAULTS.get(key, 0))
+        if isinstance(raw_val, bool):
+            errors.append("{} must be a number".format(key))
+            continue
         try:
-            cfg[key] = int(cfg.get(key, DEFAULTS.get(key, 0)))
+            cfg[key] = int(raw_val)
         except Exception:
             errors.append("{} must be a number".format(key))
 
@@ -258,6 +263,8 @@ def validate_config_values(cfg):
         errors.append("poll_interval must be 30 seconds or more (Wi-SUN duty cycle limit)")
     if not str(cfg.get("web_user", "")):
         errors.append("web_user must not be empty")
+    if not str(cfg.get("serial_port", "")).strip():
+        errors.append("serial_port must not be empty")
     if cfg.get("log_max_bytes", 0) < 65536:
         errors.append("log_max_bytes must be at least 65536 (64KB)")
 
@@ -300,6 +307,47 @@ def load_ota_status():
         ])
 
 
+_ota_lock = threading.Lock()
+MAX_OTA_UNCOMPRESSED_FILE_SIZE = 2 * 1024 * 1024
+MAX_OTA_UNCOMPRESSED_TOTAL_SIZE = 4 * 1024 * 1024
+
+
+def ota_script_running():
+    """True while the detached apply/rollback script is actually alive.
+
+    Deliberately not derived from ota_status.json: losing power mid-apply
+    leaves "applying" on disk forever, and trusting it would lock the user
+    out of both a retry and a rollback - exactly when they need one.
+    """
+    needle = OTA_APPLY_SCRIPT.encode("ascii")
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/{}/cmdline".format(entry), "rb") as f:
+                if needle in f.read():
+                    return True
+        except Exception:
+            pass   # the process exited while we were looking
+    return False
+
+
+def _safe_version_str(ver):
+    s = str(ver or "").strip()
+    return s if validate_version(s) else "unknown"
+
+
+def _read_zip_member_bounded(zf, rel_path, max_bytes):
+    info = zf.getinfo(rel_path)
+    if info.file_size > max_bytes:
+        raise ValueError("Uncompressed file too large: {}".format(rel_path))
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Uncompressed file exceeds limit: {}".format(rel_path))
+    return data
+
+
 def write_ota_status(state, message, version=None):
     status = collections.OrderedDict([
         ("state", state),
@@ -308,18 +356,21 @@ def write_ota_status(state, message, version=None):
     ])
     if version:
         status["version"] = version
-    tmp_path = OTA_STATUS_PATH + ".tmp"
+    directory = os.path.dirname(OTA_STATUS_PATH)
+    tmp_path = None
     try:
-        with open(tmp_path, "w") as f:
+        fd, tmp_path = tempfile.mkstemp(prefix=".ota_status.", suffix=".tmp", dir=directory)
+        with os.fdopen(fd, "w") as f:
             json.dump(status, f, indent=2)
             f.write("\n")
         os.rename(tmp_path, OTA_STATUS_PATH)
     except Exception as e:
         log("ota status write failed: {}".format(e))
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 def load_current_version():
@@ -355,21 +406,54 @@ def get_disk_free(path):
         return ""
 
 
+_wpa_cli_lock = threading.Lock()
+
+
+def _const_time_eq(a, b):
+    if hasattr(hmac, "compare_digest"):
+        try:
+            return hmac.compare_digest(a, b)
+        except TypeError:
+            pass
+    if len(a) != len(b):
+        return False
+    diff = 0
+    for x, y in zip(a, b):
+        diff |= ord(x) ^ ord(y)
+    return diff == 0
+
+
+def _is_root_mounted_ro():
+    # The last "/" entry wins: a "rootfs / rootfs rw" line can precede the
+    # real root filesystem.
+    opts = []
+    try:
+        with open("/proc/mounts", "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4 and parts[1] == "/":
+                    opts = parts[3].split(",")
+    except Exception:
+        pass
+    return "ro" in opts
+
+
 def get_wifi_status():
     # wpa_cli creates a reply socket using the caller's umask; under the
     # service's default (restrictive) umask, wpa_supplicant (running as a
     # different user) can't connect back to deliver the reply and the
     # command times out, so relax the umask just for this call.
-    tmp_path = "/data/local/.wifi_status.tmp"
-    old_umask = os.umask(0)
-    try:
-        os.system("wpa_cli -p /data/misc/wifi/sockets -i wlan0 status > {} 2>&1".format(shell_quote(tmp_path)))
-    except Exception:
-        return {}
-    finally:
-        os.umask(old_umask)
+    tmp_path = None
     result = {}
     try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".wifi_status.", suffix=".tmp", dir="/data/local")
+        os.close(fd)
+        with _wpa_cli_lock:
+            old_umask = os.umask(0)
+            try:
+                os.system("wpa_cli -p /data/misc/wifi/sockets -i wlan0 status > {} 2>&1".format(shell_quote(tmp_path)))
+            finally:
+                os.umask(old_umask)
         with open(tmp_path) as f:
             output = f.read()
         for line in output.splitlines():
@@ -381,6 +465,12 @@ def get_wifi_status():
                 result["mac_address"] = line[len("address="):].strip()
     except Exception:
         pass
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
     return result
 
 
@@ -441,7 +531,7 @@ def validate_ota_package(package_path):
         if "manifest.json" not in names:
             raise ValueError("manifest.json is missing")
 
-        manifest = json_loads_zip(zf.read("manifest.json"))
+        manifest = json_loads_zip(_read_zip_member_bounded(zf, "manifest.json", 64 * 1024))
         if manifest.get("name") != "cube-j1-mqtt":
             raise ValueError("Unsupported package name")
         if int(manifest.get("format", 0)) != 1:
@@ -459,6 +549,7 @@ def validate_ota_package(package_path):
             raise ValueError("manifest files must not be empty")
 
         seen_targets = set()
+        total_uncompressed = 0
         for item in files:
             rel_path = str(item.get("path", ""))
             install_to = str(item.get("install_to", ""))
@@ -467,13 +558,18 @@ def validate_ota_package(package_path):
 
             if install_to not in OTA_ALLOWED_TARGETS:
                 raise ValueError("Install target is not allowed: {}".format(install_to))
+            if install_to in seen_targets:
+                raise ValueError("Duplicate install target: {}".format(install_to))
             if OTA_ALLOWED_TARGETS[install_to]["rel_path"] != rel_path:
                 raise ValueError("Path does not match install target: {}".format(rel_path))
             if rel_path not in names:
                 raise ValueError("Package file is missing: {}".format(rel_path))
             if mode not in ("644", "755"):
                 raise ValueError("Unsupported file mode for {}: {}".format(rel_path, mode))
-            data = zf.read(rel_path)
+            data = _read_zip_member_bounded(zf, rel_path, MAX_OTA_UNCOMPRESSED_FILE_SIZE)
+            total_uncompressed += len(data)
+            if total_uncompressed > MAX_OTA_UNCOMPRESSED_TOTAL_SIZE:
+                raise ValueError("Total uncompressed OTA package size exceeds limit")
             actual_sha = hashlib.sha256(data).hexdigest()
             if actual_sha != expected_sha:
                 raise ValueError("SHA-256 mismatch for {}".format(rel_path))
@@ -492,7 +588,7 @@ def stage_ota_package(package_path, manifest):
             rel_path = str(item.get("path"))
             target = os.path.join(OTA_STAGING_DIR, rel_path)
             with open(target, "wb") as f:
-                f.write(zf.read(rel_path))
+                f.write(_read_zip_member_bounded(zf, rel_path, MAX_OTA_UNCOMPRESSED_FILE_SIZE))
             os.chmod(target, int(str(item.get("mode", "755")), 8))
 
         manifest_path = os.path.join(OTA_STAGING_DIR, "manifest.json")
@@ -552,8 +648,7 @@ def start_ota_apply(manifest):
         "restore_backups() {",
         "  for TARGET in $RESTORE_LIST; do",
         "    if [ -f \"$TARGET.bak\" ]; then",
-        "      cp \"$TARGET.bak\" \"$TARGET\"",
-        "      chmod 755 \"$TARGET\"",
+        "      cp -p \"$TARGET.bak\" \"$TARGET\"",
         "    fi",
         "  done",
         "}",
@@ -582,7 +677,7 @@ def start_ota_apply(manifest):
         staged = os.path.join(OTA_STAGING_DIR, rel_path)
         tmp_target = install_to + ".ota"
         lines.extend([
-            "cp {} {} || fail {}".format(shell_quote(install_to), shell_quote(install_to + ".bak"), shell_quote("backup " + rel_path)),
+            "cp -p {} {} || fail {}".format(shell_quote(install_to), shell_quote(install_to + ".bak"), shell_quote("backup " + rel_path)),
             "RESTORE_LIST=\"$RESTORE_LIST {}\"".format(install_to),
             "cp {} {} || fail {}".format(shell_quote(staged), shell_quote(tmp_target), shell_quote("copy " + rel_path)),
             "chmod {} {} || fail {}".format(mode, shell_quote(tmp_target), shell_quote("chmod " + rel_path)),
@@ -594,6 +689,7 @@ def start_ota_apply(manifest):
         "echo {} > {} || fail {}".format(shell_quote(version), shell_quote(OTA_VERSION_PATH), shell_quote("write version")),
         "/usr/bin/python /data/local/config_server.py --sync-avahi >> $LOG 2>&1 || fail {}".format(shell_quote("sync avahi")),
     ])
+    lines.append("rm -rf {} 2>/dev/null".format(shell_quote(OTA_STAGING_DIR)))
     lines.extend("start {} >/dev/null 2>&1".format(svc) for svc in immediate_services)
     lines.extend(shell_status_heredoc("success", "OTA update applied; services restarted", version))
     lines.append("echo \"[$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')] apply success version={}\" >> $LOG".format(version))
@@ -613,6 +709,7 @@ def start_ota_apply(manifest):
 def start_ota_rollback():
     backed_up_targets = sorted(t for t in OTA_ALLOWED_TARGETS if os.path.isfile(t + ".bak"))
     immediate_services, deferred_services = ota_restart_services(backed_up_targets)
+    current_ver = _safe_version_str(load_current_version())
 
     lines = [
         "#!/system/bin/sh",
@@ -622,7 +719,7 @@ def start_ota_rollback():
         "  MSG=\"$1\"",
         "  echo \"[$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')] manual rollback failed: $MSG\" >> $LOG",
         "  cat > $STATUS <<JSON",
-        "{\"state\":\"failed\",\"message\":\"Manual rollback failed: $MSG\",\"updated_at\":\"$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')\",\"version\":\"" + load_current_version() + "\"}",
+        "{\"state\":\"failed\",\"message\":\"Manual rollback failed: $MSG\",\"updated_at\":\"$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')\",\"version\":\"" + current_ver + "\"}",
         "JSON",
     ]
     lines.extend("  start {} >/dev/null 2>&1".format(svc) for svc in immediate_services)
@@ -639,8 +736,7 @@ def start_ota_rollback():
     for install_to in backed_up_targets:
         lines.extend([
             "if [ -f {} ]; then".format(shell_quote(install_to + ".bak")),
-            "  cp {} {} || fail {}".format(shell_quote(install_to + ".bak"), shell_quote(install_to), shell_quote("restore " + install_to)),
-            "  chmod 755 {} || fail {}".format(shell_quote(install_to), shell_quote("chmod " + install_to)),
+            "  cp -p {} {} || fail {}".format(shell_quote(install_to + ".bak"), shell_quote(install_to), shell_quote("restore " + install_to)),
             "fi",
         ])
     lines.extend([
@@ -648,7 +744,8 @@ def start_ota_rollback():
             shell_quote(OTA_VERSION_PATH + ".bak"),
             shell_quote(OTA_VERSION_PATH + ".bak"),
             shell_quote(OTA_VERSION_PATH)),
-        "ROLLED_BACK_VERSION=$(cat {} 2>/dev/null)".format(shell_quote(OTA_VERSION_PATH)),
+        "ROLLED_BACK_VERSION=$(tr -cd 'a-zA-Z0-9._+-' < {} 2>/dev/null)".format(shell_quote(OTA_VERSION_PATH)),
+        "[ -n \"$ROLLED_BACK_VERSION\" ] || ROLLED_BACK_VERSION=\"unknown\"",
         "/usr/bin/python /data/local/config_server.py --sync-avahi >> $LOG 2>&1 || fail {}".format(shell_quote("sync avahi")),
     ])
     lines.extend("start {} >/dev/null 2>&1".format(svc) for svc in immediate_services)
@@ -691,11 +788,28 @@ def form_value(form, name, default=""):
     return value
 
 
+MAX_FORM_BODY_SIZE = 64 * 1024
+
+
+def parse_content_length(headers, max_bytes, min_bytes=0):
+    raw_len = headers.get("Content-Length", "0")
+    try:
+        length = int(raw_len)
+    except (ValueError, TypeError):
+        raise ValueError("Invalid Content-Length header")
+    if length < min_bytes or length > max_bytes:
+        raise ValueError("Content-Length must be between {} and {} bytes".format(min_bytes, max_bytes))
+    return length
+
+
 def parse_post_params(handler):
-    length = int(handler.headers.get("Content-Length", "0"))
-    raw = handler.rfile.read(length)
+    length = parse_content_length(handler.headers, MAX_FORM_BODY_SIZE, min_bytes=0)
+    raw = handler.rfile.read(length) if length > 0 else b""
     if not isinstance(raw, str):
-        raw = raw.decode("utf-8")
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Request body must be valid UTF-8")
     return parse_qs(raw, keep_blank_values=True)
 
 
@@ -744,7 +858,8 @@ def validate_wifi(ssid, psk):
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ssid):
         errors.append("SSID must not contain control characters")
     # wpa_supplicant stores the SSID as at most 32 bytes, not 32 characters.
-    if len(ssid.encode("utf-8")) > 32:
+    ssid_bytes = ssid.encode("utf-8") if isinstance(ssid, type(u"")) else ssid
+    if len(ssid_bytes) > 32:
         errors.append("SSID must be 32 bytes or less")
 
     if psk:
@@ -811,6 +926,8 @@ def write_wifi(ssid, psk):
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
+        os.chmod(tmp_path, 0o660)
+        os.system("chown system:wifi {}".format(shell_quote(tmp_path)))
         os.rename(tmp_path, WPA_CONF_PATH)
     except Exception:
         try:
@@ -818,15 +935,14 @@ def write_wifi(ssid, psk):
         except Exception:
             pass
         raise
-    os.system("chmod 660 {}".format(shell_quote(WPA_CONF_PATH)))
-    os.system("chown system:wifi {}".format(shell_quote(WPA_CONF_PATH)))
     # Relaxed umask for the same reason as get_wifi_status(): wpa_supplicant
     # runs as another user and must be able to reply on the control socket.
-    old_umask = os.umask(0)
-    try:
-        os.system("wpa_cli -p {} -i wlan0 reconfigure >/dev/null 2>&1".format(shell_quote(WPA_SOCKETS)))
-    finally:
-        os.umask(old_umask)
+    with _wpa_cli_lock:
+        old_umask = os.umask(0)
+        try:
+            os.system("wpa_cli -p {} -i wlan0 reconfigure >/dev/null 2>&1".format(shell_quote(WPA_SOCKETS)))
+        finally:
+            os.umask(old_umask)
     log("wifi credentials written for ssid={!r}".format(ssid))
 
 
@@ -1032,6 +1148,7 @@ def sync_avahi_publish(cfg):
 
     _avahi_publish_kill_running()
 
+    _reap_avahi_procs()
     name = "Cube J1 MQTT {}".format(device_id)
     cmd = ["avahi-publish-service", "--no-fail", "-s", name, AVAHI_SERVICE_TYPE, str(port)] + txt_records
     env = dict(os.environ)
@@ -1047,6 +1164,8 @@ def sync_avahi_publish(cfg):
                 env=env, preexec_fn=os.setsid, close_fds=True)
         finally:
             os.close(devnull)
+        with _avahi_proc_lock:
+            _avahi_procs.append(proc)
         with open(AVAHI_PUBLISH_PID_PATH, "w") as f:
             f.write(str(proc.pid))
         log("avahi-publish-service started pid={} name={} port={}".format(proc.pid, name, port))
@@ -1054,6 +1173,19 @@ def sync_avahi_publish(cfg):
     except Exception as e:
         log("avahi-publish-service failed to start: {}".format(e))
         return False
+
+
+_avahi_procs = []
+_avahi_proc_lock = threading.Lock()
+
+
+def _reap_avahi_procs():
+    with _avahi_proc_lock:
+        alive = []
+        for proc in _avahi_procs:
+            if proc.poll() is None:
+                alive.append(proc)
+        _avahi_procs[:] = alive
 
 
 def sync_avahi(cfg):
@@ -1090,23 +1222,44 @@ def sync_avahi_hostname(device_id):
     if not changed:
         return False
 
+    was_ro = _is_root_mounted_ro()
+    tmp_path = None
     try:
+        # Unconditional (a no-op when already rw): was_ro only decides
+        # whether to restore ro, so misreading it can't block the update.
         os.system("mount -o rw,remount / >/dev/null 2>&1")
-        with open(AVAHI_CONF_PATH, "w") as f:
+        directory = os.path.dirname(AVAHI_CONF_PATH)
+        fd, tmp_path = tempfile.mkstemp(prefix=".avahi.", suffix=".tmp", dir=directory)
+        with os.fdopen(fd, "w") as f:
             f.writelines(lines)
-        os.chmod(AVAHI_CONF_PATH, 0o644)
+        os.chmod(tmp_path, 0o644)
+        os.rename(tmp_path, AVAHI_CONF_PATH)
+        tmp_path = None
         log("avahi host-name set to {}".format(hostname))
         return True
     except Exception as e:
         log("avahi config update failed: {}".format(e))
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
         return False
+    finally:
+        if was_ro:
+            os.system("mount -o ro,remount / >/dev/null 2>&1")
 
 
 class ConfigHandler(BaseHTTPRequestHandler):
     server_version = "CubeJ1Config/1.0"
+    timeout = 30
 
     def log_message(self, fmt, *args):
         log("%s - %s" % (self.client_address[0], fmt % args))
+
+    def _web_port(self):
+        cfg = getattr(self.server, "config", None) or load_config()
+        return cfg.get("web_port", DEFAULTS.get("web_port", 8080))
 
     def _send(self, code, body, content_type="text/html; charset=utf-8"):
         if not isinstance(body, bytes):
@@ -1115,15 +1268,21 @@ class ConfigHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
     def _unauthorized(self):
+        body = b"Authentication required\n"
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="Cube J1 MQTT Config"')
         self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
-        self.wfile.write(b"Authentication required\n")
+        self.wfile.write(body)
 
     def _authorized(self):
         cfg = self.server.config
@@ -1139,7 +1298,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         except Exception:
             return False
         expected = "{}:{}".format(user, password)
-        return decoded == expected
+        return _const_time_eq(decoded, expected)
 
     def _require_auth(self):
         if not self._authorized():
@@ -1173,9 +1332,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
 
     def _setup_only(self):
         self._send(403,
-                   "Only Wi-Fi setup is available over the setup access point.\n"
-                   "Connect to the home network and use http://<device-ip>:8080/ "
-                   "for everything else.\n",
+                   ("Only Wi-Fi setup is available over the setup access point.\n"
+                    "Connect to the home network and use http://<device-ip>:{}/ "
+                    "for everything else.\n").format(self._web_port()),
                    "text/plain; charset=utf-8")
 
     def _handle_setup_get(self, path):
@@ -1202,19 +1361,20 @@ class ConfigHandler(BaseHTTPRequestHandler):
         return self._do_get_main()
 
     def _do_get_main(self):
-        if self.path == "/status.json":
+        path = self.path.split("?", 1)[0]
+        if path == "/status.json":
             if not self._require_auth():
                 return
             self._send(200, json.dumps(load_status(), indent=2) + "\n",
                        "application/json; charset=utf-8")
             return
-        if self.path == "/ota_status.json":
+        if path == "/ota_status.json":
             if not self._require_auth():
                 return
             self._send(200, json.dumps(load_ota_status(), indent=2) + "\n",
                        "application/json; charset=utf-8")
             return
-        if self.path == "/config.json":
+        if path == "/config.json":
             if not self._require_auth():
                 return
             if self._reject_locked():
@@ -1222,13 +1382,13 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(load_config(), indent=2) + "\n",
                        "application/json; charset=utf-8")
             return
-        if self.path == "/mqtt_bridge.log":
+        if path == "/mqtt_bridge.log":
             if not self._require_auth():
                 return
             self._send(200, tail_log_file(BRIDGE_LOG_PATH, 262144) or "No log yet\n",
                        "text/plain; charset=utf-8")
             return
-        if self.path == "/serial.log":
+        if path == "/serial.log":
             if not self._require_auth():
                 return
             if self._reject_locked():
@@ -1236,68 +1396,91 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self._send(200, tail_log_file(SERIAL_LOG_PATH, 262144) or "No log yet\n",
                        "text/plain; charset=utf-8")
             return
-        if self.path not in ("/", "/index.html"):
+        if path not in ("/", "/index.html"):
             self._send(404, "Not found\n", "text/plain; charset=utf-8")
             return
         if not self._require_auth():
             return
         self._send(200, self._render_form())
 
+    def _parse_post_or_400(self):
+        try:
+            return parse_post_params(self)
+        except ValueError as e:
+            self._send(400, "Bad request: {}\n".format(e), "text/plain; charset=utf-8")
+            return None
+
     def do_POST(self):
+        path = self.path.split("?", 1)[0]
         if self._via_setup_ap():
-            if self.path.split("?", 1)[0] != "/wifi/save":
+            if path != "/wifi/save":
                 self._setup_only()
                 return
             if not self._require_auth():
                 return
             self._handle_wifi_save(from_setup_ap=True)
             return
-        if self.path == "/wifi/save":
+        if path == "/wifi/save":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
             self._handle_wifi_save(from_setup_ap=False)
             return
-        if self.path == "/ota/upload":
+        if path == "/ota/upload":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
             self._handle_ota_upload()
             return
-        if self.path == "/ota/rollback":
+        if path == "/ota/rollback":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
-            params = parse_post_params(self)
-            active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
-            if not has_ota_backup():
-                self._send(400, self._render_form(errors=["No OTA backup is available to roll back to"], message="Rollback failed", active_section=active_section))
+            params = self._parse_post_or_400()
+            if params is None:
                 return
-            start_ota_rollback()
+            active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
+            if not _ota_lock.acquire(False):
+                self._send(409, self._render_form(errors=["Another OTA operation is already in progress"], message="Rollback busy", active_section=active_section))
+                return
+            try:
+                if ota_script_running():
+                    self._send(409, self._render_form(errors=["An OTA update is currently being applied"], message="Rollback busy", active_section=active_section))
+                    return
+                if not has_ota_backup():
+                    self._send(400, self._render_form(errors=["No OTA backup is available to roll back to"], message="Rollback failed", active_section=active_section))
+                    return
+                start_ota_rollback()
+            finally:
+                _ota_lock.release()
             self._send(200, self._render_form(message="OTA rollback accepted. Services will restart.", active_section=active_section))
             return
-        if self.path == "/config/import":
+        if path == "/config/import":
             if not self._require_auth():
                 return
             if self._reject_locked():
                 return
             self._handle_config_import()
             return
-        if self.path == "/reboot":
+        if path == "/reboot":
             if not self._require_auth():
                 return
-            params = parse_post_params(self)
+            params = self._parse_post_or_400()
+            if params is None:
+                return
             active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
             reboot_device()
             self._send(200, self._render_form(message="Reboot requested. The device will restart in a few seconds.", active_section=active_section))
             return
-        if self.path == "/wisun/rescan":
+        if path == "/wisun/rescan":
             if not self._require_auth():
                 return
-            params = parse_post_params(self)
+            params = self._parse_post_or_400()
+            if params is None:
+                return
             active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
             clear_pan_cache()
             restart_bridge()
@@ -1308,7 +1491,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 active_section=active_section))
             return
 
-        if self.path != "/save":
+        if path != "/save":
             self._send(404, "Not found\n", "text/plain; charset=utf-8")
             return
         if not self._require_auth():
@@ -1316,7 +1499,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
         if self._reject_locked():
             return
 
-        params = parse_post_params(self)
+        params = self._parse_post_or_400()
+        if params is None:
+            return
         active_section = normalize_section_name(params.get("next_section", ["config"])[0], "config")
         cfg = load_config()
         old_adb_enabled = cfg.get("adb_enabled", DEFAULTS.get("adb_enabled"))
@@ -1334,6 +1519,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
         try:
             save_config(cfg)
             self.server.config = cfg
+            with _setup_httpd_lock:
+                if _setup_httpd is not None:
+                    _setup_httpd.config = cfg
             sync_avahi(cfg)
             if cfg.get("adb_enabled") != old_adb_enabled:
                 apply_adb_setting(cfg.get("adb_enabled"))
@@ -1345,7 +1533,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
             self._send(500, self._render_form(errors=[str(e)], message="Save failed", active_section=active_section))
 
     def _handle_wifi_save(self, from_setup_ap):
-        params = parse_post_params(self)
+        params = self._parse_post_or_400()
+        if params is None:
+            return
         ssid = params.get("wifi_ssid", [""])[0]
         psk = params.get("wifi_psk", [""])[0]
 
@@ -1373,7 +1563,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
 
         if connected:
             message = ("Connected to {}. The device is now reachable at "
-                       "http://{}:8080/ on your home network.").format(ssid, ip_address or "<device-ip>")
+                       "http://{}:{}/ on your home network.").format(
+                           ssid, ip_address or "<device-ip>", self._web_port())
         else:
             message = ("Saved, but the device has not associated with {} yet. "
                        "Check the password and the 2.4GHz band, then try again."
@@ -1442,12 +1633,12 @@ button {{ font-size: 16px; padding: 11px 20px; width: 100%; border: 1px solid #2
 {form}
 </div>
 <p class="muted note">Only Wi-Fi setup is available here. Meter, MQTT and log
-screens stay on the home network at <code>http://&lt;device-ip&gt;:8080/</code>,
+screens stay on the home network at <code>http://&lt;device-ip&gt;:{web_port}/</code>,
 because this access point uses a fixed, publicly known passphrase.</p>
 </main>
 </body>
 </html>
-""".format(message=message_html, errors=error_html, form=form_html)
+""".format(message=message_html, errors=error_html, form=form_html, web_port=self._web_port())
 
     def _render_wifi_panel(self):
         current = read_wifi_ssid()
@@ -1482,10 +1673,11 @@ setup access point comes back on the next boot.</p>
                 active_section="maintenance"))
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
-        if length < 1 or length > MAX_CONFIG_IMPORT_SIZE:
+        try:
+            length = parse_content_length(self.headers, MAX_CONFIG_IMPORT_SIZE, min_bytes=1)
+        except ValueError as e:
             self._send(400, self._render_form(
-                errors=["Config import size must be between 1 byte and {} bytes".format(MAX_CONFIG_IMPORT_SIZE)],
+                errors=[str(e)],
                 message="Config import failed",
                 active_section="maintenance"))
             return
@@ -1514,6 +1706,8 @@ setup access point comes back on the next boot.</p>
             old_adb_enabled = load_config().get("adb_enabled", DEFAULTS.get("adb_enabled"))
 
             loaded = json.loads(raw, object_pairs_hook=collections.OrderedDict)
+            if not isinstance(loaded, dict):
+                raise ValueError("Config JSON must be an object")
             cfg = collections.OrderedDict(DEFAULTS)
             for key, val in loaded.items():
                 if key in DEFAULTS:
@@ -1526,6 +1720,9 @@ setup access point comes back on the next boot.</p>
 
             save_config(cfg)
             self.server.config = cfg
+            with _setup_httpd_lock:
+                if _setup_httpd is not None:
+                    _setup_httpd.config = cfg
             sync_avahi(cfg)
             if cfg.get("adb_enabled") != old_adb_enabled:
                 apply_adb_setting(cfg.get("adb_enabled"))
@@ -1553,14 +1750,23 @@ setup access point comes back on the next boot.</p>
                 active_section="maintenance"))
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
-        if length < 1 or length > MAX_OTA_PACKAGE_SIZE:
+        try:
+            length = parse_content_length(self.headers, MAX_OTA_PACKAGE_SIZE, min_bytes=1)
+        except ValueError as e:
             self._send(400, self._render_form(
-                errors=["OTA package size must be between 1 byte and {} bytes".format(MAX_OTA_PACKAGE_SIZE)],
+                errors=[str(e)],
                 message="OTA upload failed",
                 active_section="maintenance"))
             return
 
+        if not _ota_lock.acquire(False):
+            self._send(409, self._render_form(
+                errors=["Another OTA operation is already in progress"],
+                message="OTA upload busy",
+                active_section="maintenance"))
+            return
+        # Everything from here on must stay inside the try: its finally is
+        # what releases _ota_lock.
         try:
             form = cgi.FieldStorage(
                 fp=self.rfile,
@@ -1570,6 +1776,12 @@ setup access point comes back on the next boot.</p>
                     "CONTENT_TYPE": ctype,
                     "CONTENT_LENGTH": str(length),
                 })
+            if ota_script_running():
+                self._send(409, self._render_form(
+                    errors=["An OTA update is currently being applied"],
+                    message="OTA upload busy",
+                    active_section="maintenance"))
+                return
             if "package" not in form.keys():
                 raise ValueError("No OTA package was uploaded")
             active_section = normalize_section_name(form_value(form, "next_section", "maintenance"), "maintenance")
@@ -1600,7 +1812,14 @@ setup access point comes back on the next boot.</p>
                     pass
                 raise
 
-            manifest = validate_ota_package(OTA_UPLOAD_PATH)
+            try:
+                manifest = validate_ota_package(OTA_UPLOAD_PATH)
+            except Exception:
+                try:
+                    os.unlink(OTA_UPLOAD_PATH)
+                except Exception:
+                    pass
+                raise
             stage_ota_package(OTA_UPLOAD_PATH, manifest)
             version = str(manifest.get("version", ""))
             write_ota_status("uploaded", "OTA package uploaded and validated", version)
@@ -1610,6 +1829,8 @@ setup access point comes back on the next boot.</p>
             log("ota upload failed: {}".format(e))
             write_ota_status("failed", "OTA upload failed: {}".format(e))
             self._send(400, self._render_form(errors=[str(e)], message="OTA upload failed", active_section="maintenance"))
+        finally:
+            _ota_lock.release()
 
     def _render_form(self, message=None, errors=None, active_section="status"):
         cfg = load_config()
@@ -1770,10 +1991,14 @@ summary {{ cursor: pointer; font-weight: 600; }}
     }}
 
     function refreshLog(url, boxId) {{
-        fetch(url).then(function(r) {{ return r.text(); }}).then(function(text) {{
+        if (!document.getElementById(boxId)) return;
+        fetch(url).then(function(r) {{
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.text();
+        }}).then(function(text) {{
             var box = document.getElementById(boxId);
             if (!box) return;
-            if (!text || text === "No log yet") {{
+            if (!text || text.trim() === "No log yet") {{
                 box.innerHTML = '<p class="muted">No log yet.</p>';
                 return;
             }}
@@ -1789,14 +2014,16 @@ summary {{ cursor: pointer; font-weight: 600; }}
 
     function refreshLogs() {{
         refreshLog("/mqtt_bridge.log", "bridge-log-box");
-        refreshLog("/serial.log", "serial-log-box");
+        if (document.getElementById("serial-log-box")) {{
+            refreshLog("/serial.log", "serial-log-box");
+        }}
     }}
 
     function updateLogPolling() {{
         if (activeSection === "logs") {{
             refreshLogs();
             if (!logTimer) {{
-                logTimer = setInterval(refreshLogs, 1000);
+                logTimer = setInterval(refreshLogs, 5000);
             }}
         }} else if (logTimer) {{
             clearInterval(logTimer);
