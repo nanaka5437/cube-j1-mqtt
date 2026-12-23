@@ -260,15 +260,24 @@ def open_serial(port, baud=115200):
     termios.tcflush(fd, termios.TCIOFLUSH)
     return fd
 
+SERIAL_LINE_MAX_BYTES = 4096
+
 def serial_write(fd, data):
     serial_log("TX", data)
-    if isinstance(data, bytes):
-        os.write(fd, data)
-    else:
-        os.write(fd, data.encode("ascii"))
+    raw = data if isinstance(data, bytes) else data.encode("ascii")
+    sent = 0
+    total = len(raw)
+    while sent < total:
+        n = os.write(fd, raw[sent:])
+        if n <= 0:
+            raise IOError("Serial short/zero write")
+        sent += n
 
 def serial_readline(fd, timeout=10):
-    """Read one CRLF-terminated line; return decoded str or None on timeout."""
+    """Read one CRLF-terminated line; return decoded str or None on timeout.
+
+    Raises IOError if the port hangs up.
+    """
     buf = b""
     deadline = time.time() + timeout
     while True:
@@ -280,16 +289,22 @@ def serial_readline(fd, timeout=10):
             continue
         ch = os.read(fd, 1)
         if not ch:
-            continue
-        buf += ch
+            # Not a timeout: every caller retries on None straight away, and
+            # select() keeps reporting a hung-up fd as readable. Raising
+            # hands over to the callers' delayed reconnect path instead.
+            raise IOError("Serial EOF (port hung up)")
+        if len(buf) < SERIAL_LINE_MAX_BYTES:
+            buf += ch
         if buf.endswith(b"\r\n"):
             line = buf[:-2].decode("ascii", errors="replace")
             serial_log("RX", line)
             return line
+        if len(buf) >= SERIAL_LINE_MAX_BYTES:
+            log("Serial line exceeded {} bytes without CRLF; discarding".format(SERIAL_LINE_MAX_BYTES))
+            serial_log("RX_TRUNC", buf[:256].decode("ascii", errors="replace"))
+            return None
     if buf:
-        line = buf.decode("ascii", errors="replace")
-        serial_log("RX", line)
-        return line
+        serial_log("RX_PARTIAL", buf.decode("ascii", errors="replace"))
     return None
 
 def _led_blink(stop_event, colors, interval=0.2):
@@ -419,7 +434,11 @@ def skscan(fd):
         pan_list  = []
         current   = {}
         scan_done = False
-        deadline  = time.time() + duration
+        # SKSCAN's duration is an exponent: 9.6ms * (2^duration + 1) per
+        # channel. The FFFFFFFF mask can cover up to 28 channels; assume all of
+        # them, since EVENT 22 ends the wait early when there are fewer.
+        scan_timeout = max(10, int(0.01 * ((1 << duration) + 1) * 28) + 5)
+        deadline  = time.time() + scan_timeout
         while time.time() < deadline:
             line = serial_readline(fd, timeout=2)
             if line is None:
@@ -439,7 +458,12 @@ def skscan(fd):
 
         if pan_list:
             log("SKSCAN found {} PAN(s), selecting best LQI".format(len(pan_list)))
-            pan_list.sort(key=lambda p: int(p.get("LQI", "0"), 16), reverse=True)
+            def _parse_lqi(p):
+                try:
+                    return int(p.get("LQI", "0"), 16)
+                except (ValueError, TypeError):
+                    return 0
+            pan_list.sort(key=_parse_lqi, reverse=True)
             return pan_list[0]
 
         log("SKSCAN no PAN found, retrying with longer duration")
@@ -533,8 +557,10 @@ def join_pan(fd, pan):
         raise RuntimeError("SKLL64 failed")
     log("Meter IPv6: {}".format(ipv6))
 
-    skcommand(fd, "SKSREG S2 {}".format(channel))
-    skcommand(fd, "SKSREG S3 {}".format(pan_id))
+    for reg_cmd in ("SKSREG S2 {}".format(channel), "SKSREG S3 {}".format(pan_id)):
+        resp = skcommand(fd, reg_cmd)
+        if any(r.startswith("FAIL") for r in resp):
+            raise RuntimeError("{} failed: {}".format(reg_cmd, resp))
 
     log("SKJOIN {}".format(ipv6))
     serial_write(fd, "SKJOIN {}\r\n".format(ipv6))
@@ -566,17 +592,25 @@ def join_pan(fd, pan):
 def wisun_connect(fd, br_id, br_pwd):
     """Full SKSTACK-IP join sequence. Returns IPv6 address of meter."""
     log("SKRESET")
-    skcommand(fd, "SKRESET", timeout=5)
+    resp = skcommand(fd, "SKRESET", timeout=5)
+    if any(r.startswith("FAIL") for r in resp):
+        log("Warning: SKRESET returned FAIL: {}".format(resp))
     time.sleep(1)
 
     log("SKSETPWD")
-    skcommand(fd, "SKSETPWD C {}".format(br_pwd))
+    resp = skcommand(fd, "SKSETPWD C {}".format(br_pwd))
+    if any(r.startswith("FAIL") for r in resp):
+        raise RuntimeError("SKSETPWD failed: {}".format(resp))
 
     log("SKSETRBID")
-    skcommand(fd, "SKSETRBID {}".format(br_id))
+    resp = skcommand(fd, "SKSETRBID {}".format(br_id))
+    if any(r.startswith("FAIL") for r in resp):
+        raise RuntimeError("SKSETRBID failed: {}".format(resp))
 
     # Force ASCII-hex ERXUDP payload format so parser stays stable.
-    skcommand(fd, "WOPT 1")
+    resp = skcommand(fd, "WOPT 1")
+    if any(r.startswith("FAIL") for r in resp):
+        log("Warning: WOPT 1 returned FAIL: {}".format(resp))
 
     # A scan costs 30-60s (more when it retries) and the meter isn't going
     # to move, so the last PAN that worked is tried first. Anything that
@@ -668,10 +702,10 @@ def parse_property_map(edt):
     prop_map = edt[1:]
     result = set()
     if count < 16:
-        for epc in prop_map:
+        for epc in prop_map[:count]:
             result.add(epc)
     else:
-        for i, b in enumerate(prop_map):
+        for i, b in enumerate(prop_map[:16]):
             for bit in range(8):
                 if b & (1 << bit):
                     result.add(((bit + 0x08) << 4) + i)
@@ -791,9 +825,11 @@ def decode_measurements(props):
                     0x0A: 10.0, 0x0B: 100.0, 0x0C: 1000.0, 0x0D: 10000.0}
         result["unit_kwh"] = unit_map.get(unit_byte, 1.0)
 
-    # E7: instantaneous power W (4-byte signed)
+    # E7: instantaneous power W (4-byte signed; 0x7FFFFFFE/0x7FFFFFFF = no data/overflow)
     if 0xE7 in props and len(props[0xE7]) >= 4:
-        result["power_w"] = struct.unpack(">i", bytes(props[0xE7][:4]))[0]
+        power_raw = struct.unpack(">i", bytes(props[0xE7][:4]))[0]
+        if power_raw not in (0x7FFFFFFE, 0x7FFFFFFF):
+            result["power_w"] = power_raw
 
     # E0: cumulative forward kWh (4-byte unsigned × coeff × unit)
     if 0xE0 in props and len(props[0xE0]) >= 4:
@@ -803,11 +839,13 @@ def decode_measurements(props):
     if 0xE3 in props and len(props[0xE3]) >= 4:
         result["energy_reverse_raw"] = struct.unpack(">I", bytes(props[0xE3][:4]))[0]
 
-    # E8: instantaneous current R,T phase (2×signed short, 0.1A)
+    # E8: instantaneous current R,T phase (2×signed short, 0.1A; 0x7FFE/0x7FFF = no data/overflow)
     if 0xE8 in props and len(props[0xE8]) >= 4:
         r, t = struct.unpack(">hh", bytes(props[0xE8][:4]))
-        result["current_r_a"] = r / 10.0
-        result["current_t_a"] = t / 10.0
+        if r not in (0x7FFE, 0x7FFF):
+            result["current_r_a"] = r / 10.0
+        if t not in (0x7FFE, 0x7FFF):
+            result["current_t_a"] = t / 10.0
 
     # D0: one-minute measured cumulative energy
     if 0xD0 in props and len(props[0xD0]) >= 15:
@@ -829,20 +867,22 @@ def decode_measurements(props):
 
     return result
 
+INVALID_CUMULATIVE_ENERGY = (None, MISSING_CUMULATIVE_ENERGY, 0xFFFFFFFF)
+
 def apply_energy_scale(measurements, coeff, unit_kwh):
     c = measurements.get("coefficient", coeff)
     u = measurements.get("unit_kwh", unit_kwh)
-    if "energy_forward_raw" in measurements:
+    if measurements.get("energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["energy_forward_kwh"] = measurements["energy_forward_raw"] * c * u
-    if "energy_reverse_raw" in measurements:
+    if measurements.get("energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["energy_reverse_kwh"] = measurements["energy_reverse_raw"] * c * u
-    if measurements.get("one_minute_energy_forward_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("one_minute_energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["one_minute_energy_forward_kwh"] = measurements["one_minute_energy_forward_raw"] * c * u
-    if measurements.get("one_minute_energy_reverse_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("one_minute_energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["one_minute_energy_reverse_kwh"] = measurements["one_minute_energy_reverse_raw"] * c * u
-    if measurements.get("fixed_time_energy_forward_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("fixed_time_energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["fixed_time_energy_forward_kwh"] = measurements["fixed_time_energy_forward_raw"] * c * u
-    if measurements.get("fixed_time_energy_reverse_raw") not in (None, MISSING_CUMULATIVE_ENERGY):
+    if measurements.get("fixed_time_energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["fixed_time_energy_reverse_kwh"] = measurements["fixed_time_energy_reverse_raw"] * c * u
     return measurements
 
@@ -1030,14 +1070,23 @@ def read_erxudp(fd, timeout=15, expected_tid=None):
             # Tail fields are stable: ... <secured> <side> <datalen> <data>
             if len(parts) >= 10:
                 hex_data = parts[-1].strip()
-                if not hex_data.startswith("1081"):
+                if not hex_data.upper().startswith("1081"):
+                    continue
+                try:
+                    expected_len = int(parts[-2], 16)
+                except ValueError:
+                    log("ERXUDP invalid datalen field: {}".format(parts[-2]))
                     continue
                 try:
                     frame = bytearray(binascii.unhexlify(hex_data))
                 except Exception as e:
                     log("ERXUDP hex decode error: {}".format(e))
                     continue
-                if expected_tid is not None and len(frame) >= 4:
+                if len(frame) < 12 or len(frame) != expected_len:
+                    log("ERXUDP frame length mismatch (got {}, expected {}) - ignoring".format(
+                        len(frame), expected_len))
+                    continue
+                if expected_tid is not None:
                     frame_tid = struct.unpack(">H", bytes(frame[2:4]))[0]
                     if frame_tid != expected_tid:
                         log("ERXUDP TID mismatch (got {:04X}, expected {:04X}) - ignoring stale response".format(
