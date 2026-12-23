@@ -1134,6 +1134,22 @@ def reconnect_wisun(mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
         write_status(last_error="EPC detection after reconnect failed: {}".format(e3))
     return ipv6, poll_epcs, static_values, tid
 
+def rejoin_until_connected(mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
+                           static_values, poll_epcs_ref):
+    """reconnect_wisun(), retried until it works. None on shutdown."""
+    while not _shutdown_event.is_set():
+        try:
+            return reconnect_wisun(mqtt, device_id, fd, br_id, br_pwd, tid,
+                                   poll_epcs, static_values, poll_epcs_ref)
+        except Exception as e:
+            log("Wi-SUN reconnect failed: {} - retry in {}s".format(
+                e, TUNING["wisun_retry_delay"]))
+            write_status(wisun_connected=False,
+                         last_error="Wi-SUN reconnect failed: {}".format(e))
+            publish_bridge_status(mqtt, device_id)
+            _shutdown_event.wait(TUNING["wisun_retry_delay"])
+    return None
+
 def read_erxudp(fd, timeout=15, expected_tid=None):
     """Wait for ERXUDP and return payload as bytearray, or None.
 
@@ -2059,14 +2075,12 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
 
             if consecutive_timeouts >= TUNING["max_consecutive_timeouts"]:
                 log("{} consecutive timeouts - forcing Wi-SUN reconnect".format(consecutive_timeouts))
-                try:
-                    ipv6, poll_epcs, static_values, tid = reconnect_wisun(
-                        mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
-                        static_values, poll_epcs_ref)
-                except Exception as e2:
-                    log("Wi-SUN reconnect after repeated timeouts failed: {}".format(e2))
-                    write_status(wisun_connected=False,
-                                 last_error="Wi-SUN reconnect failed: {}".format(e2))
+                joined = rejoin_until_connected(
+                    mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
+                    static_values, poll_epcs_ref)
+                if joined is None:
+                    break
+                ipv6, poll_epcs, static_values, tid = joined
                 consecutive_timeouts = 0
 
             # Periodic PINGREQ / PINGRESP timeout is handled in MQTTClient._keepalive_loop.
@@ -2091,14 +2105,12 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
                 log("Status publish failed: {}".format(e_pub))
             if _shutdown_event.wait(30):
                 break
-            try:
-                ipv6, poll_epcs, static_values, tid = reconnect_wisun(
-                    mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
-                    static_values, poll_epcs_ref)
-            except Exception as e2:
-                log("Wi-SUN reconnect failed: {}".format(e2))
-                write_status(wisun_connected=False,
-                             last_error="Wi-SUN reconnect failed: {}".format(e2))
+            joined = rejoin_until_connected(
+                mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
+                static_values, poll_epcs_ref)
+            if joined is None:
+                break
+            ipv6, poll_epcs, static_values, tid = joined
 
 
 if __name__ == "__main__":
