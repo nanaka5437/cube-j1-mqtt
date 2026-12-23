@@ -3,8 +3,17 @@
 PT="/tmp/production_tool"
 ROOT_WAS_RO=0
 
+# Shell builtins only (awk may not exist on the device). The last "/" entry
+# wins: a "rootfs / rootfs rw" line can precede the real root filesystem.
 is_root_ro() {
-    awk '$2 == "/" { split($4, opts, ","); for (i in opts) if (opts[i] == "ro") exit 0; exit 1 }' /proc/mounts 2>/dev/null
+    root_opts=""
+    while read -r _dev mnt _type opts _rest; do
+        [ "$mnt" = "/" ] && root_opts="$opts"
+    done < /proc/mounts
+    case ",$root_opts," in
+        *,ro,*) return 0 ;;
+    esac
+    return 1
 }
 
 restore_root_mount() {
@@ -92,10 +101,12 @@ chmod 755 /data/local/disable_p2p_ap.sh                      || die "failed to c
 chmod 644 /data/local/cube-j1-mqtt.version                   || die "failed to chmod VERSION"
 
 # make root filesystem writable so we can update init RC files
+# Always remount - it is a no-op when / is already rw. is_root_ro only decides
+# whether to put it back afterwards, so misreading it can't break the install.
 if is_root_ro; then
     ROOT_WAS_RO=1
-    mount -o rw,remount / || die "failed to remount / read-write"
 fi
+mount -o rw,remount / || echo "production_tool warning: remount of / failed" >&2
 
 # disable wisund (it holds /dev/ttyS1 and blocks our bridge)
 cp "$PT/wisund_disabled.rc" /system/etc/init/wisund.rc || die "failed to install wisund.rc"
