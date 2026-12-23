@@ -407,10 +407,10 @@ def skcommand(fd, cmd, timeout=10):
     t.daemon = True
     t.start()
 
-    serial_write(fd, cmd + "\r\n")
     lines = []
-    deadline = monotonic_time() + timeout
     try:
+        serial_write(fd, cmd + "\r\n")
+        deadline = monotonic_time() + timeout
         while monotonic_time() < deadline:
             line = serial_readline(fd, timeout=max(0.5, deadline - monotonic_time()))
             if line is None:
