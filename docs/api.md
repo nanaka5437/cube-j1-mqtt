@@ -43,13 +43,14 @@ MQTTブリッジ（`mqtt_bridge.py`）の現在の状態。`mqtt_bridge.py`が`/
 | `mqtt_host` / `mqtt_port` | string/number | 接続先MQTTブローカー |
 | `wisun_connected` | bool | Wi-SUN（スマートメーター）への接続状態 |
 | `meter_ipv6` | string | スマートメーターのIPv6アドレス |
+| `wisun_channel` / `wisun_pan_id` / `wisun_lqi` / `wisun_pan_source` | string\|null | 接続中のWi-SUNチャンネル・PAN ID・LQI・接続元（`cache`/`scan`） |
 | `device_id` | string | デバイスID |
 | `serial_port` | string | シリアルポート |
 | `poll_interval` | number | ポーリング間隔（秒） |
 | `bridge_started_at` | string | ブリッジ起動時刻（JST） |
 | `last_measurement_at` | string\|null | 最終計測成功時刻（JST） |
 | `last_values` | object | 直近の計測値（`power_w`, `energy_forward_kwh`, `energy_reverse_kwh`, `current_r_a`, `current_t_a`, `one_minute_energy_forward_kwh`, `one_minute_energy_reverse_kwh`, `fixed_time_energy_forward_kwh`, `fixed_time_energy_reverse_kwh`, `operation_status`, `fault_status`, `meter_date`, `meter_time`のうち取得できたもの） |
-| `gettable_epcs` / `polling_epcs` | string[] | メーターが対応するEPC／実際にポーリングしているEPC（`"0xE7"`形式） |
+| `gettable_epcs` / `polling_epcs` / `static_epcs` | string[] | メーターが対応するEPC／実際にポーリングしているEPC／静的取得EPC（`"0xE7"`形式） |
 | `last_error` | string | 直近のエラーメッセージ（正常時は空文字） |
 | `updated_at` | string | このJSONの最終更新時刻（JST） |
 
@@ -58,7 +59,7 @@ MQTTブリッジ（`mqtt_bridge.py`）の現在の状態。`mqtt_bridge.py`が`/
 
 | フィールド | 型 | 説明 |
 |---|---|---|
-| `state` | string | `idle` / `applying` / `success` / `failed` / `rolled_back` |
+| `state` | string | `idle` / `uploaded` / `applying` / `success` / `failed` / `rolled_back` |
 | `message` | string | 状態の説明文 |
 | `updated_at` | string | 更新時刻（JST） |
 | `version` | string | 適用/ロールバック後のバージョン文字列 |
@@ -93,11 +94,21 @@ Web UI本体（HTML）。Androidクライアントからは通常不要。
 | `mqtt_user` / `mqtt_pass` | MQTT認証情報 | - |
 | `device_id` | デバイスID | avahiのmDNSホスト名（`<device_id>.local`）にも反映される |
 | `serial_port` | シリアルポート | 通常`/dev/ttyS1`固定 |
-| `poll_interval` | ポーリング間隔（秒） | 数値、1以上 |
+| `poll_interval` | ポーリング間隔（秒） | 数値、30以上（Wi-SUNデューティ比制限） |
 | `web_port` | Web UIのポート | 数値、1〜65535。**80は不可**（本体nginxと衝突） |
 | `web_user` / `web_pass` | Web UI Basic認証情報 | `web_user`は空不可 |
 | `log_max_bytes` | `mqtt_bridge.log`/`serial.log`のローテーションしきい値（バイト） | 数値、65536（64KB）以上 |
 | `adb_enabled` | ADBのネットワーク経由アクセス（TCP `5555`）の有効/無効 | チェックボックス。チェック時のみ`"1"`が送信され、未送信時は無効として扱われる |
+| `pan_cache_enabled` | Wi-SUN PAN情報キャッシュの有効/無効 | チェックボックス。チェック時のみ`"1"`が送信され、未送信時は無効として扱われる |
+| `scan_duration_start` | PANスキャン開始duration | 数値、2〜14 |
+| `scan_duration_max` | PANスキャン最大duration | 数値、2〜14（`scan_duration_start`以上） |
+| `join_timeout` | SKJOIN完了待機タイムアウト（秒） | 数値、10〜600 |
+| `response_timeout` | ERXUDP応答待機タイムアウト（秒） | 数値、3〜120 |
+| `property_map_max_retries` | プロパティマップ取得リトライ回数 | 数値、1〜10 |
+| `property_map_retry_delay` | プロパティマップ取得リトライ間隔（秒） | 数値、0〜120 |
+| `request_interval_ms` | 分割Getリクエスト間隔（ミリ秒） | 数値、0〜10000 |
+| `max_consecutive_timeouts` | Wi-SUN再接続までの連続タイムアウト回数 | 数値、1〜50 |
+| `wisun_retry_delay` | Wi-SUN接続失敗時の再試行間隔（秒） | 数値、10〜3600 |
 | `restart_bridge` | `"1"`を送るとMQTTブリッジを再起動 | 任意 |
 
 挙動:
@@ -107,6 +118,19 @@ Web UI本体（HTML）。Androidクライアントからは通常不要。
 - `web_port`変更は**ブリッジ自身の再起動が必要**（`POST /reboot`または`adb`での`cubej_web_ui`再起動）
 - `adb_enabled`が前回保存時の値から変化していれば、保存直後に`adbd`を再起動して即座に反映する
 - `locked_mode=true`時は`403`（設定の変更自体ができない）
+
+### `POST /wifi/save`
+自宅Wi-FiのSSID/パスワードを`/data/misc/wifi/wpa_supplicant.conf`へ保存し、`wpa_cli reconfigure`で再接続する。Content-Type: `application/x-www-form-urlencoded`。
+
+| フィールド名 | 説明 |
+|---|---|
+| `wifi_ssid` | Wi-Fi SSID（1〜32バイト、制御文字・`"`・`\`不可） |
+| `wifi_psk` | WPA-PSKパスフレーズ（空＝オープン、または8〜63文字） |
+
+挙動: 通常ネットワーク（`:8080`）経由では`locked_mode=true`時に`403`。セットアップAP（`192.168.100.1:80`）経由ではWi-Fi設定のみ許可される。
+
+### `POST /wisun/rescan`
+保存済みのPANキャッシュ（`/data/local/pan_cache.json`）を削除し、MQTTブリッジを再起動してWi-SUNのPANスキャンを再実行する。パラメータ不要。`200`。
 
 ### `POST /reboot`
 本体を再起動する（レスポンス送信後1秒待ってバックグラウンドで`reboot`実行）。パラメータ不要。`200`固定。
@@ -162,6 +186,16 @@ OTAパッケージ（zip）を適用する。Content-Type: `multipart/form-data`
     "web_pass": "cubej1",
     "log_max_bytes": 10485760,
     "adb_enabled": true,
+    "pan_cache_enabled": true,
+    "scan_duration_start": 4,
+    "scan_duration_max": 10,
+    "join_timeout": 90,
+    "response_timeout": 15,
+    "property_map_max_retries": 3,
+    "property_map_retry_delay": 3,
+    "request_interval_ms": 0,
+    "max_consecutive_timeouts": 3,
+    "wisun_retry_delay": 60,
     "locked_mode": false
 }
 ```

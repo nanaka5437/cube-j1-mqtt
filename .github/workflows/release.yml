@@ -24,14 +24,23 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
           elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            VERSION="${GITHUB_REF_NAME}"
           else
-            echo "value=manual-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            VERSION="manual-${GITHUB_RUN_NUMBER}"
           fi
+          case "$VERSION" in
+            *[!a-zA-Z0-9._+-]*)
+              echo "Invalid version string: $VERSION" >&2
+              exit 1
+              ;;
+          esac
+          printf 'value=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Build OTA package
         run: |

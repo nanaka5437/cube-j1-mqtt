@@ -96,7 +96,7 @@ Cube J1 は USB メモリ内の特定ファイル構成を検出すると自動�
 初期ログインはユーザー名 `admin`、パスワード `cubej1` です。運用前に `web_user` / `web_pass` を変更してください。
 同じ画面では MQTT 接続状態、Wi-SUN 接続状態、最終取得時刻、最終取得値、取得対象 EPC などのステータスも確認できます。
 機械的に取得したい場合は `http://<Cube-J1 の IP アドレス>:8080/status.json` を参照できます。
-Web UI の OTA Update から `cube-j1-mqtt-update.zip` をアップロードすると、`mqtt_bridge.py` と `config_server.py` を本体上で更新できます。
+Web UI の OTA Update から `cube-j1-mqtt-update.zip` をアップロードすると、`mqtt_bridge.py`・`config_server.py`・`disable_p2p_ap.sh` を本体上で更新できます。
 
 ※ 設定を再度変更したい場合は、Web UI から変更するか、USB メモリ内のファイルを編集して Cube J1 に挿入し、電源を再投入してください。
 
@@ -153,6 +153,7 @@ Web UI の OTA Update から `cube-j1-mqtt-update.zip` をアップロードす�
 | `log_max_bytes` | `mqtt_bridge.log` / `serial.log` のローテーションしきい値（バイト、デフォルトは `10485760` = 10MB）。上限到達時に `.1` へ退避し、旧 `.1` は削除します |
 | `adb_enabled` | ADBのネットワーク経由アクセス（TCPポート `5555`）の有効/無効（デフォルトは `true`）。本ツールはLAN内での運用を前提としているため既定で有効ですが、Web UIから無効化できます |
 | `pan_cache_enabled` | 前回接続に成功した PAN 情報（チャンネル・PAN ID・MACアドレス）を `/data/local/pan_cache.json` に保存し、次回以降の接続でPANスキャンを省略する（デフォルトは `true`）。詳細は「PAN 情報のキャッシュ」を参照 |
+| `locked_mode` | LAN外運用向けのロックモード（デフォルトは `false`）。USBインストール時にのみ設定可能で、Web UIからは変更できません。詳細は「運用環境について（LAN内 / LAN外）」を参照 |
 
 ### Wi-SUN のタイムアウト・リトライ設定
 
@@ -171,7 +172,6 @@ Web UI の OTA Update から `cube-j1-mqtt-update.zip` をアップロードす�
 | `wisun_retry_delay` | `60` | 10〜3600 | Wi-SUN 接続に失敗した場合の再試行間隔（秒） |
 
 ※ `scan_duration_max` は `scan_duration_start` 以上である必要があります（保存時に検証されます）。
-| `locked_mode` | LAN外運用向けのロックモード（デフォルトは `false`）。USBインストール時にのみ設定可能で、Web UIからは変更できません。詳細は「運用環境について（LAN内 / LAN外）」を参照 |
 
 `br_id`、`br_pwd`、`mqtt_host` が未設定の場合、MQTT ブリッジはスマートメーター接続を開始せず、Web UI 上に `Configuration: required` と不足項目を表示して待機します。
 Web UI で保存すると、通常は MQTT ブリッジが自動的に再起動して設定を反映します。
@@ -309,7 +309,7 @@ USB メモリ挿入時に Cube J1 が自動実行するメインスクリプト�
 
 1. **ADB の TCP 有効化**: ポート `5555` で ADB 接続を受け付けるように設定（本ツールはLAN内での運用を前提としているため既定で有効。Web UIの `adb_enabled` から後で無効化できます。`config.json` で `locked_mode` を有効にしている場合はこの手順自体をスキップします）
 2. **Wi-Fi 設定**: `wpa_supplicant.conf` をシステムに配置してネットワークを再起動し、Wi-Fi 接続が完了するまで LED を青色で点滅させて待機（最大 5 分、タイムアウト後も処理は続行）
-3. **ブリッジプログラムと設定 Web UI の配置**: `config.json`、`mqtt_bridge.py`、`config_server.py` を `/data/local/` ディレクトリへコピー
+3. **ブリッジプログラムと設定 Web UI の配置**: `config.json`、`mqtt_bridge.py`、`config_server.py`、`disable_p2p_ap.sh`、`led_effect.sh`、`VERSION`（`/data/local/cube-j1-mqtt.version`）を `/data/local/` ディレクトリへコピー
 4. **競合サービスの停止**: Wi-SUN モジュール（`/dev/ttyS1`）を占有してしまう既存サービス（`wisund`、`NDEcLiteAgent`）を停止し、以後の起動を無効化
 5. **init サービスの登録**: 再起動後もプログラムが自動起動するよう、`mqtt_ha_bridge.rc`・`config_server.rc`・`disable_p2p_ap.rc` を `/system/etc/init/` へ配置
 6. **ブリッジと設定 Web UI の即時起動**: `mqtt_ha_bridge` サービスとして `mqtt_bridge.py`、`cubej_web_ui` サービスとして `config_server.py` を起動開始
