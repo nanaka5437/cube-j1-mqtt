@@ -8,6 +8,7 @@ Python 2.7 stdlib only.
 from __future__ import print_function
 
 import base64
+import binascii
 import collections
 import hashlib
 import hmac
@@ -67,6 +68,9 @@ PLACEHOLDER_SSID = "ssid"
 AVAHI_CONF_PATH = "/system/etc/avahi-daemon.conf"
 AVAHI_SERVICE_TYPE = "_cubej1-mqtt._tcp"
 AVAHI_PUBLISH_PID_PATH = "/data/local/avahi_publish.pid"
+# Written by an early version. This firmware's avahi-daemon does load it, and
+# then refuses our live registration of the same name.
+AVAHI_LEGACY_SERVICE_PATH = "/data/misc/avahi/services/cube-j1-mqtt.service"
 # This firmware's dbus-daemon listens on the Android-style socket path below instead of
 # the upstream default (/var/run/dbus/system_bus_socket), which is what avahi-publish-service
 # is linked against, so it must be told explicitly or it reports "Daemon not running".
@@ -172,12 +176,22 @@ BOOL_FIELDS = set(["adb_enabled", "pan_cache_enabled"])
 SECTION_NAMES = ["status", "measurements", "config", "maintenance", "logs"]
 
 
+LOG_MAX_BYTES = 2 * 1024 * 1024
+_log_lock = threading.Lock()
+
+
 def log(msg):
-    try:
-        with open(LOG_PATH, "a") as f:
-            f.write("[{}] {}\n".format(now_str(), msg))
-    except Exception:
-        pass
+    with _log_lock:
+        try:
+            if os.path.getsize(LOG_PATH) >= LOG_MAX_BYTES:
+                os.rename(LOG_PATH, LOG_PATH + ".1")
+        except Exception:
+            pass   # not created yet
+        try:
+            with open(LOG_PATH, "a") as f:
+                f.write("[{}] {}\n".format(now_str(), msg))
+        except Exception:
+            pass
 
 
 def load_config():
@@ -261,12 +275,21 @@ def validate_config_values(cfg):
         errors.append("mqtt_port must be between 1 and 65535")
     if cfg.get("poll_interval", 0) < 30:
         errors.append("poll_interval must be 30 seconds or more (Wi-SUN duty cycle limit)")
-    if not str(cfg.get("web_user", "")):
+    if not to_native_str(cfg.get("web_user", "")):
         errors.append("web_user must not be empty")
-    if not str(cfg.get("serial_port", "")).strip():
+    if not to_native_str(cfg.get("serial_port", "")).strip():
         errors.append("serial_port must not be empty")
     if cfg.get("log_max_bytes", 0) < 65536:
         errors.append("log_max_bytes must be at least 65536 (64KB)")
+    elif cfg.get("log_max_bytes", 0) > 100 * 1024 * 1024:
+        errors.append("log_max_bytes must be 104857600 (100MB) or less")
+    if cfg.get("poll_interval", 0) > 86400:
+        errors.append("poll_interval must be 86400 seconds (1 day) or less")
+    # Same character set as mqtt_bridge._sanitize_device_id().
+    device_id = cfg.get("device_id") or "cubej1"
+    if (not isinstance(device_id, (str, type(u"")))
+            or not re.match(r"^[A-Za-z0-9_-]+\Z", device_id)):
+        errors.append("device_id may only contain letters, digits, '_' and '-'")
 
     for key, (low, high) in sorted(TUNING_RANGES.items()):
         value = cfg.get(key)
@@ -459,6 +482,8 @@ def get_wifi_status():
         for line in output.splitlines():
             if line.startswith("ssid="):
                 result["ssid"] = line[len("ssid="):].strip()
+            elif line.startswith("wpa_state="):
+                result["wpa_state"] = line[len("wpa_state="):].strip()
             elif line.startswith("ip_address="):
                 result["ip_address"] = line[len("ip_address="):].strip()
             elif line.startswith("address="):
@@ -597,8 +622,15 @@ def stage_ota_package(package_path, manifest):
             f.write("\n")
 
 
+def to_native_str(value):
+    """str() that also accepts non-ASCII text on Python 2 (as UTF-8 bytes)."""
+    if isinstance(value, type(u"")) and not isinstance(value, str):
+        return value.encode("utf-8")
+    return str(value)
+
+
 def shell_quote(s):
-    return "'" + str(s).replace("'", "'\"'\"'") + "'"
+    return "'" + to_native_str(s).replace("'", "'\"'\"'") + "'"
 
 
 def make_status_json(state, message, version):
@@ -645,12 +677,15 @@ def start_ota_apply(manifest):
         "LOG={}".format(shell_quote(OTA_LOG_PATH)),
         "STATUS={}".format(shell_quote(OTA_STATUS_PATH)),
         "RESTORE_LIST=\"\"",
+        "VERSION_SAVED=\"\"",
         "restore_backups() {",
         "  for TARGET in $RESTORE_LIST; do",
         "    if [ -f \"$TARGET.bak\" ]; then",
         "      cp -p \"$TARGET.bak\" \"$TARGET\"",
         "    fi",
         "  done",
+        "  if [ -n \"$VERSION_SAVED\" ]; then cp {} {}; fi".format(
+            shell_quote(OTA_VERSION_PATH + ".bak"), shell_quote(OTA_VERSION_PATH)),
         "}",
         "fail() {",
         "  MSG=\"$1\"",
@@ -685,7 +720,7 @@ def start_ota_apply(manifest):
         ])
 
     lines.extend([
-        "cp {} {} 2>/dev/null".format(shell_quote(OTA_VERSION_PATH), shell_quote(OTA_VERSION_PATH + ".bak")),
+        "cp {} {} 2>/dev/null && VERSION_SAVED=1".format(shell_quote(OTA_VERSION_PATH), shell_quote(OTA_VERSION_PATH + ".bak")),
         "echo {} > {} || fail {}".format(shell_quote(version), shell_quote(OTA_VERSION_PATH), shell_quote("write version")),
         "/usr/bin/python /data/local/config_server.py --sync-avahi >> $LOG 2>&1 || fail {}".format(shell_quote("sync avahi")),
     ])
@@ -768,7 +803,7 @@ def start_ota_rollback():
 
 
 def html_escape(s):
-    return _html_escape("" if s is None else str(s), quote=True)
+    return _html_escape("" if s is None else to_native_str(s), quote=True)
 
 
 def normalize_section_name(value, default="status"):
@@ -830,9 +865,16 @@ def read_wifi_ssid():
             text = f.read()
     except Exception:
         return ""
-    m = re.search(r'^\s*ssid="(.*)"\s*$', text, re.MULTILINE)
+    m = re.search(r'^\s*ssid=(?:"(.*)"|([0-9A-Fa-f]+))\s*$', text, re.MULTILINE)
     if not m:
         return ""
+    if m.group(2):
+        # wpa_supplicant's own form for SSIDs that are not printable ASCII.
+        try:
+            ssid = binascii.unhexlify(m.group(2))
+        except Exception:
+            return m.group(2)
+        return ssid if isinstance(ssid, str) else ssid.decode("utf-8", "replace")
     ssid = m.group(1)
     return "" if ssid == PLACEHOLDER_SSID else ssid
 
@@ -946,11 +988,25 @@ def write_wifi(ssid, psk):
     log("wifi credentials written for ssid={!r}".format(ssid))
 
 
-def wait_for_wifi(timeout=45):
-    """Poll wpa_supplicant until association completes. True if it did."""
+def wpa_escape_ssid(ssid):
+    """ssid the way wpa_cli prints it: non-printable bytes become \\xNN."""
+    raw = ssid.encode("utf-8") if isinstance(ssid, type(u"")) else ssid
+    return "".join(chr(b) if 0x20 <= b <= 0x7E else "\\x{:02x}".format(b)
+                   for b in bytearray(raw))
+
+
+def wait_for_wifi(ssid, timeout=45):
+    """Poll wpa_supplicant until it has joined ssid. True if it did.
+
+    An ip_address alone proves nothing: it is the interface's address, which
+    outlives the previous association while the new one is still failing.
+    """
+    expected = wpa_escape_ssid(ssid)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if (get_wifi_status() or {}).get("ip_address"):
+        status = get_wifi_status() or {}
+        if (status.get("wpa_state") == "COMPLETED" and status.get("ip_address")
+                and status.get("ssid") == expected.strip()):
             return True
         time.sleep(3)
     return False
@@ -1100,7 +1156,7 @@ def apply_adb_setting(enabled):
 
 
 def sanitize_hostname(value):
-    name = re.sub(r"[^A-Za-z0-9-]", "-", str(value or "")).strip("-")
+    name = re.sub(r"[^A-Za-z0-9-]", "-", to_native_str(value or "")).strip("-")
     return name.lower() or "cubej1"
 
 
@@ -1124,6 +1180,13 @@ def _avahi_publish_kill_running():
     if "avahi-publish" in cmdline:
         try:
             os.kill(pid, signal.SIGTERM)
+            # The daemon refuses a second registration of the same name, so
+            # let the old one go first.
+            for _ in range(20):
+                _reap_avahi_procs()
+                if not os.path.exists("/proc/{}".format(pid)):
+                    break
+                time.sleep(0.1)
         except Exception as e:
             log("avahi-publish-service kill pid={} failed: {}".format(pid, e))
     try:
@@ -1132,11 +1195,22 @@ def _avahi_publish_kill_running():
         pass
 
 
+def _remove_legacy_avahi_service():
+    if not os.path.exists(AVAHI_LEGACY_SERVICE_PATH):
+        return
+    try:
+        os.remove(AVAHI_LEGACY_SERVICE_PATH)
+        log("removed legacy avahi service file")
+        time.sleep(2)   # avahi-daemon drops the name once inotify fires
+    except Exception as e:
+        log("legacy avahi service file remove failed: {}".format(e))
+
+
 def sync_avahi_publish(cfg):
     # avahi-daemon only reads service files from /etc/avahi/services, which lives on
     # the read-only system partition, so the service is registered live over D-Bus
     # via avahi-publish-service instead of dropping a static .service file.
-    device_id = str(cfg.get("device_id", "cubej1") or "cubej1")
+    device_id = to_native_str(cfg.get("device_id", "cubej1") or "cubej1")
     port = int(cfg.get("web_port", 8080))
     version = load_current_version() or "unknown"
     txt_records = [
@@ -1146,6 +1220,7 @@ def sync_avahi_publish(cfg):
         "version={}".format(version),
     ]
 
+    _remove_legacy_avahi_service()
     _avahi_publish_kill_running()
 
     _reap_avahi_procs()
@@ -1286,8 +1361,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
 
     def _authorized(self):
         cfg = self.server.config
-        user = str(cfg.get("web_user", "admin"))
-        password = str(cfg.get("web_pass", "cubej1"))
+        user = to_native_str(cfg.get("web_user", "admin"))
+        password = to_native_str(cfg.get("web_pass", "cubej1"))
         header = self.headers.get("Authorization", "")
         if not header.startswith("Basic "):
             return False
@@ -1558,7 +1633,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
             fail([str(e)])
             return
 
-        connected = wait_for_wifi()
+        connected = wait_for_wifi(ssid)
         ip_address = (get_wifi_status() or {}).get("ip_address", "")
 
         if connected:

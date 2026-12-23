@@ -407,10 +407,10 @@ def skcommand(fd, cmd, timeout=10):
     t.daemon = True
     t.start()
 
-    serial_write(fd, cmd + "\r\n")
     lines = []
-    deadline = monotonic_time() + timeout
     try:
+        serial_write(fd, cmd + "\r\n")
+        deadline = monotonic_time() + timeout
         while monotonic_time() < deadline:
             line = serial_readline(fd, timeout=max(0.5, deadline - monotonic_time()))
             if line is None:
@@ -956,6 +956,12 @@ INVALID_CUMULATIVE_ENERGY = (None, MISSING_CUMULATIVE_ENERGY, 0xFFFFFFFF)
 def apply_energy_scale(measurements, coeff, unit_kwh):
     c = measurements.get("coefficient", coeff)
     u = measurements.get("unit_kwh", unit_kwh)
+    if u is None:
+        # E1 has not been received yet. Guessing would publish a value off by
+        # a power of ten into total_increasing sensors.
+        if any(key.endswith("_raw") for key in measurements):
+            log("Energy unit (E1) not received yet - holding back kWh values")
+        return measurements
     if measurements.get("energy_forward_raw") not in INVALID_CUMULATIVE_ENERGY:
         measurements["energy_forward_kwh"] = measurements["energy_forward_raw"] * c * u
     if measurements.get("energy_reverse_raw") not in INVALID_CUMULATIVE_ENERGY:
@@ -1134,6 +1140,22 @@ def reconnect_wisun(mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
         write_status(last_error="EPC detection after reconnect failed: {}".format(e3))
     return ipv6, poll_epcs, static_values, tid
 
+def rejoin_until_connected(mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
+                           static_values, poll_epcs_ref):
+    """reconnect_wisun(), retried until it works. None on shutdown."""
+    while not _shutdown_event.is_set():
+        try:
+            return reconnect_wisun(mqtt, device_id, fd, br_id, br_pwd, tid,
+                                   poll_epcs, static_values, poll_epcs_ref)
+        except Exception as e:
+            log("Wi-SUN reconnect failed: {} - retry in {}s".format(
+                e, TUNING["wisun_retry_delay"]))
+            write_status(wisun_connected=False,
+                         last_error="Wi-SUN reconnect failed: {}".format(e))
+            publish_bridge_status(mqtt, device_id)
+            _shutdown_event.wait(TUNING["wisun_retry_delay"])
+    return None
+
 def read_erxudp(fd, timeout=15, expected_tid=None):
     """Wait for ERXUDP and return payload as bytearray, or None.
 
@@ -1288,12 +1310,23 @@ class MQTTClient(object):
         write_status(mqtt_connected=False,
                      last_error="MQTT error: {}".format(reason))
         try:
+            # close() alone does not wake the receive thread's recv(), and on
+            # Python 2 the connection stays open for as long as that runs.
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
             sock.close()
         except Exception:
             pass
 
     def _queue(self, topic, payload, retain):
         with self._queue_lock:
+            # Only the newest value of a topic matters once we are back, and
+            # keeping them all would push discovery messages out.
+            for item in list(self._out_queue):
+                if item[0] == topic:
+                    self._out_queue.remove(item)
             self._out_queue.append((topic, payload, retain))
             while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
                 self._out_queue.popleft()
@@ -1457,7 +1490,8 @@ class MQTTClient(object):
                 self._send_raw(self._make_pkt(topic, payload, retain))
             except Exception as e:
                 with self._queue_lock:
-                    self._out_queue.appendleft(item)
+                    if not any(queued[0] == topic for queued in self._out_queue):
+                        self._out_queue.appendleft(item)
                     while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
                         self._out_queue.pop()
                 log("MQTT queued publish failed: {}".format(e))
@@ -1575,9 +1609,10 @@ class MQTTClient(object):
                                   expected_sock=sock)
             return
         try:
-            self._send_raw(b"\xC0\x00", sock=sock)
+            # Set first: the receive thread may clear it before send returns.
             if self._pending_ping_since is None:
                 self._pending_ping_since = monotonic_time()
+            self._send_raw(b"\xC0\x00", sock=sock)
         except Exception as e:
             log("MQTT ping error: {}".format(e))
             self._drop_connection(e, expected_sock=sock)
@@ -1751,7 +1786,8 @@ def publish_measurements(mqtt, device_id, m, retain=False):
         send("effective_digits", str(m["effective_digits"]))
     for key in TEXT_MEASUREMENT_KEYS:
         if key in m and m[key] is not None:
-            send(key, str(m[key]))
+            # Not str(): it raises on non-ASCII text under Python 2.
+            send(key, m[key])
 
 def publish_bridge_status(mqtt, device_id):
     base = "cubej/{}".format(device_id)
@@ -1772,15 +1808,15 @@ def publish_bridge_status(mqtt, device_id):
 # Main
 # ---------------------------------------------------------------------------
 
-def wait_for_next_poll(poll_interval, command_queue, command_event, last_on_demand):
+def wait_for_next_poll(deadline, command_queue, command_event, last_on_demand):
     """Block until the next scheduled poll is due, or a button press arrives.
 
-    Returns the queued action name, or None when poll_interval simply
-    elapsed. Presses that come in faster than ON_DEMAND_MIN_INTERVAL stay
+    deadline is the monotonic time of that poll. Returns the queued action
+    name, or None once the poll is due - which wins over a waiting press, so
+    presses can never postpone it. Presses that come in faster than ON_DEMAND_MIN_INTERVAL stay
     queued until the rate limit lets them through (or until the regular
     poll overtakes them, which serves the same data anyway).
     """
-    deadline = monotonic_time() + poll_interval
     while not _shutdown_event.is_set():
         # Cleared before looking at the queue, never after: a press landing
         # between the check and the clear would otherwise have its wakeup
@@ -1789,6 +1825,8 @@ def wait_for_next_poll(poll_interval, command_queue, command_event, last_on_dema
         if _shutdown_event.is_set():
             return None
         now = monotonic_time()
+        if now >= deadline:
+            return None
         if command_queue:
             ready_at = last_on_demand[0] + ON_DEMAND_MIN_INTERVAL
             if now >= ready_at:
@@ -1989,7 +2027,7 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
 
     tid       = 1
     coeff     = 1
-    unit_kwh  = 1.0
+    unit_kwh  = None   # unknown until the meter reports E1
     last_ping = monotonic_time()
     last_status_publish = 0
     consecutive_timeouts = 0
@@ -2003,6 +2041,8 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
         sync_poll_epcs(mqtt, device_id, poll_epcs, poll_epcs_ref)
 
     next_action = None
+    next_poll_at = 0
+    latest_values = {}
     while not _shutdown_event.is_set():
         try:
             if next_action:
@@ -2042,7 +2082,14 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
                     # merge the connection's copy back in - otherwise they'd
                     # drop out of status.json and the Web UI on every cycle.
                     reported = dict(static_values)
-                    reported.update(m)
+                    if epcs != poll_epcs:
+                        # An on-demand read covers only some properties.
+                        m_all = dict(latest_values)
+                        m_all.update(m)
+                        latest_values = m_all
+                    else:
+                        latest_values = dict(m)
+                    reported.update(latest_values)
                     write_status(last_measurement_at=now_str(),
                                  last_values=measurement_summary(reported),
                                  wisun_connected=True,
@@ -2059,14 +2106,12 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
 
             if consecutive_timeouts >= TUNING["max_consecutive_timeouts"]:
                 log("{} consecutive timeouts - forcing Wi-SUN reconnect".format(consecutive_timeouts))
-                try:
-                    ipv6, poll_epcs, static_values, tid = reconnect_wisun(
-                        mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
-                        static_values, poll_epcs_ref)
-                except Exception as e2:
-                    log("Wi-SUN reconnect after repeated timeouts failed: {}".format(e2))
-                    write_status(wisun_connected=False,
-                                 last_error="Wi-SUN reconnect failed: {}".format(e2))
+                joined = rejoin_until_connected(
+                    mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
+                    static_values, poll_epcs_ref)
+                if joined is None:
+                    break
+                ipv6, poll_epcs, static_values, tid = joined
                 consecutive_timeouts = 0
 
             # Periodic PINGREQ / PINGRESP timeout is handled in MQTTClient._keepalive_loop.
@@ -2075,7 +2120,9 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
                 publish_bridge_status(mqtt, device_id)
                 last_status_publish = monotonic_time()
 
-            next_action = wait_for_next_poll(poll_interval, command_queue,
+            if epcs == poll_epcs or next_poll_at == 0:
+                next_poll_at = monotonic_time() + poll_interval
+            next_action = wait_for_next_poll(next_poll_at, command_queue,
                                              command_event, last_on_demand)
 
         except Exception as e:
@@ -2091,14 +2138,12 @@ def _run_bridge_loop(mqtt, device_id, fd, br_id, br_pwd, poll_interval,
                 log("Status publish failed: {}".format(e_pub))
             if _shutdown_event.wait(30):
                 break
-            try:
-                ipv6, poll_epcs, static_values, tid = reconnect_wisun(
-                    mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
-                    static_values, poll_epcs_ref)
-            except Exception as e2:
-                log("Wi-SUN reconnect failed: {}".format(e2))
-                write_status(wisun_connected=False,
-                             last_error="Wi-SUN reconnect failed: {}".format(e2))
+            joined = rejoin_until_connected(
+                mqtt, device_id, fd, br_id, br_pwd, tid, poll_epcs,
+                static_values, poll_epcs_ref)
+            if joined is None:
+                break
+            ipv6, poll_epcs, static_values, tid = joined
 
 
 if __name__ == "__main__":
