@@ -274,7 +274,10 @@ def serial_write(fd, data):
         sent += n
 
 def serial_readline(fd, timeout=10):
-    """Read one CRLF-terminated line; return decoded str or None on timeout/EOF."""
+    """Read one CRLF-terminated line; return decoded str or None on timeout.
+
+    Raises IOError if the port hangs up.
+    """
     buf = b""
     deadline = time.time() + timeout
     while True:
@@ -286,8 +289,10 @@ def serial_readline(fd, timeout=10):
             continue
         ch = os.read(fd, 1)
         if not ch:
-            log("Serial EOF detected")
-            return None
+            # Not a timeout: every caller retries on None straight away, and
+            # select() keeps reporting a hung-up fd as readable. Raising
+            # hands over to the callers' delayed reconnect path instead.
+            raise IOError("Serial EOF (port hung up)")
         if len(buf) < SERIAL_LINE_MAX_BYTES:
             buf += ch
         if buf.endswith(b"\r\n"):
@@ -386,8 +391,10 @@ def skscan(fd):
         pan_list  = []
         current   = {}
         scan_done = False
-        # BP35C0 SKSCAN duration is an exponent: ~0.01s * (2^duration + 1) per channel across 14 channels.
-        scan_timeout = max(10, int(0.015 * ((1 << duration) + 1) * 14) + 5)
+        # SKSCAN's duration is an exponent: 9.6ms * (2^duration + 1) per
+        # channel. The FFFFFFFF mask can cover up to 28 channels; assume all of
+        # them, since EVENT 22 ends the wait early when there are fewer.
+        scan_timeout = max(10, int(0.01 * ((1 << duration) + 1) * 28) + 5)
         deadline  = time.time() + scan_timeout
         while time.time() < deadline:
             line = serial_readline(fd, timeout=2)
