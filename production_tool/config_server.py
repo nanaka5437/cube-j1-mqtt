@@ -172,12 +172,22 @@ BOOL_FIELDS = set(["adb_enabled", "pan_cache_enabled"])
 SECTION_NAMES = ["status", "measurements", "config", "maintenance", "logs"]
 
 
+LOG_MAX_BYTES = 2 * 1024 * 1024
+_log_lock = threading.Lock()
+
+
 def log(msg):
-    try:
-        with open(LOG_PATH, "a") as f:
-            f.write("[{}] {}\n".format(now_str(), msg))
-    except Exception:
-        pass
+    with _log_lock:
+        try:
+            if os.path.getsize(LOG_PATH) >= LOG_MAX_BYTES:
+                os.rename(LOG_PATH, LOG_PATH + ".1")
+        except Exception:
+            pass   # not created yet
+        try:
+            with open(LOG_PATH, "a") as f:
+                f.write("[{}] {}\n".format(now_str(), msg))
+        except Exception:
+            pass
 
 
 def load_config():
