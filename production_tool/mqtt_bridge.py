@@ -344,15 +344,53 @@ TUNING_DEFAULTS = collections.OrderedDict([
     ("max_consecutive_timeouts",  3),    # silent polls before forcing a rejoin
     ("wisun_retry_delay",         60),   # seconds between failed join attempts
 ])
+TUNING_BOUNDS = {
+    "scan_duration_start":       (1, 14),
+    "scan_duration_max":         (1, 14),
+    "join_timeout":              (10, 600),
+    "response_timeout":          (3, 120),
+    "property_map_max_retries":  (1, 20),
+    "property_map_retry_delay":  (1, 60),
+    "request_interval_ms":       (0, 10000),
+    "max_consecutive_timeouts":  (1, 100),
+    "wisun_retry_delay":         (5, 600),
+}
 TUNING = dict(TUNING_DEFAULTS)
+
+def _safe_int(val, default, min_val=None, max_val=None, name=""):
+    if isinstance(val, bool):
+        log("Invalid {} (bool) in config - falling back to {}".format(name, default))
+        return default
+    try:
+        num = int(val)
+    except Exception:
+        log("Invalid {} in config - falling back to {}".format(name, default))
+        return default
+    if min_val is not None and num < min_val:
+        log("{}={} below minimum {} - clamping".format(name, num, min_val))
+        num = min_val
+    if max_val is not None and num > max_val:
+        log("{}={} above maximum {} - clamping".format(name, num, max_val))
+        num = max_val
+    return num
+
+def _sanitize_device_id(raw_id):
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw_id or "").strip())
+    if not cleaned:
+        log("Invalid device_id {!r} - falling back to cubej1".format(raw_id))
+        return "cubej1"
+    if cleaned != str(raw_id or ""):
+        log("Sanitized device_id {!r} -> {!r}".format(raw_id, cleaned))
+    return cleaned
 
 def apply_tuning(cfg):
     for key, default in TUNING_DEFAULTS.items():
-        try:
-            TUNING[key] = int(cfg.get(key, default))
-        except Exception:
-            log("Invalid {} in config - falling back to {}".format(key, default))
-            TUNING[key] = default
+        lo, hi = TUNING_BOUNDS[key]
+        TUNING[key] = _safe_int(cfg.get(key, default), default, lo, hi, key)
+    if TUNING["scan_duration_start"] > TUNING["scan_duration_max"]:
+        log("scan_duration_start ({}) > scan_duration_max ({}) - clamping start".format(
+            TUNING["scan_duration_start"], TUNING["scan_duration_max"]))
+        TUNING["scan_duration_start"] = TUNING["scan_duration_max"]
     non_default = dict((k, v) for k, v in TUNING.items() if v != TUNING_DEFAULTS[k])
     if non_default:
         log("Tuning overrides: {}".format(non_default))
@@ -1595,16 +1633,17 @@ def main():
                  last_error="Loading configuration")
 
     cfg           = wait_for_config()
-    LOG_MAX_BYTES = int(cfg.get("log_max_bytes", LOG_MAX_BYTES))
+    LOG_MAX_BYTES = _safe_int(cfg.get("log_max_bytes", LOG_MAX_BYTES), LOG_MAX_BYTES,
+                              1024, 100 * 1024 * 1024, "log_max_bytes")
     br_id         = cfg["br_id"]
     br_pwd        = cfg["br_pwd"]
     ha_host       = cfg["mqtt_host"]
-    ha_port       = int(cfg.get("mqtt_port", 1883))
+    ha_port       = _safe_int(cfg.get("mqtt_port", 1883), 1883, 1, 65535, "mqtt_port")
     ha_user       = cfg.get("mqtt_user", "")
     ha_pass       = cfg.get("mqtt_pass", "")
-    device_id     = cfg.get("device_id", "cubej1")
-    serial_port   = cfg.get("serial_port", "/dev/ttyS1")
-    poll_interval = int(cfg.get("poll_interval", 60))
+    device_id     = _sanitize_device_id(cfg.get("device_id", "cubej1"))
+    serial_port   = cfg.get("serial_port", "/dev/ttyS1") or "/dev/ttyS1"
+    poll_interval = _safe_int(cfg.get("poll_interval", 60), 60, 30, 86400, "poll_interval")
     apply_tuning(cfg)
     PAN_CACHE_ENABLED = bool(cfg.get("pan_cache_enabled", PAN_CACHE_ENABLED))
     if not PAN_CACHE_ENABLED:
