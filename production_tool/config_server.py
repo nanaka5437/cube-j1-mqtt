@@ -645,12 +645,15 @@ def start_ota_apply(manifest):
         "LOG={}".format(shell_quote(OTA_LOG_PATH)),
         "STATUS={}".format(shell_quote(OTA_STATUS_PATH)),
         "RESTORE_LIST=\"\"",
+        "VERSION_SAVED=\"\"",
         "restore_backups() {",
         "  for TARGET in $RESTORE_LIST; do",
         "    if [ -f \"$TARGET.bak\" ]; then",
         "      cp -p \"$TARGET.bak\" \"$TARGET\"",
         "    fi",
         "  done",
+        "  if [ -n \"$VERSION_SAVED\" ]; then cp {} {}; fi".format(
+            shell_quote(OTA_VERSION_PATH + ".bak"), shell_quote(OTA_VERSION_PATH)),
         "}",
         "fail() {",
         "  MSG=\"$1\"",
@@ -685,7 +688,7 @@ def start_ota_apply(manifest):
         ])
 
     lines.extend([
-        "cp {} {} 2>/dev/null".format(shell_quote(OTA_VERSION_PATH), shell_quote(OTA_VERSION_PATH + ".bak")),
+        "cp {} {} 2>/dev/null && VERSION_SAVED=1".format(shell_quote(OTA_VERSION_PATH), shell_quote(OTA_VERSION_PATH + ".bak")),
         "echo {} > {} || fail {}".format(shell_quote(version), shell_quote(OTA_VERSION_PATH), shell_quote("write version")),
         "/usr/bin/python /data/local/config_server.py --sync-avahi >> $LOG 2>&1 || fail {}".format(shell_quote("sync avahi")),
     ])
