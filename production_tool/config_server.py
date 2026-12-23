@@ -374,19 +374,18 @@ def _const_time_eq(a, b):
 
 
 def _is_root_mounted_ro():
+    # The last "/" entry wins: a "rootfs / rootfs rw" line can precede the
+    # real root filesystem.
+    opts = []
     try:
         with open("/proc/mounts", "r") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 4 and parts[1] == "/":
                     opts = parts[3].split(",")
-                    if "ro" in opts:
-                        return True
-                    if "rw" in opts:
-                        return False
     except Exception:
         pass
-    return False
+    return "ro" in opts
 
 
 def get_wifi_status():
@@ -1151,8 +1150,9 @@ def sync_avahi_hostname(device_id):
     was_ro = _is_root_mounted_ro()
     tmp_path = None
     try:
-        if was_ro:
-            os.system("mount -o rw,remount / >/dev/null 2>&1")
+        # Unconditional (a no-op when already rw): was_ro only decides
+        # whether to restore ro, so misreading it can't block the update.
+        os.system("mount -o rw,remount / >/dev/null 2>&1")
         directory = os.path.dirname(AVAHI_CONF_PATH)
         fd, tmp_path = tempfile.mkstemp(prefix=".avahi.", suffix=".tmp", dir=directory)
         with os.fdopen(fd, "w") as f:
