@@ -64,6 +64,20 @@ def monotonic_time():
         return time.time()
 
 _shutdown_event = threading.Event()
+_shutdown_signal = [None]
+
+def _on_shutdown_signal(signum, _frame):
+    # Runs on the main thread between two bytecodes, possibly while that same
+    # thread holds _log_lock or an Event's internal lock. None of those are
+    # reentrant, so only record the signal; _shutdown_watcher does the rest.
+    _shutdown_signal[0] = signum
+
+def _shutdown_watcher(command_event):
+    while _shutdown_signal[0] is None:
+        time.sleep(0.2)
+    _shutdown_event.set()
+    command_event.set()
+    log("Received signal {} - shutting down".format(_shutdown_signal[0]))
 
 CONFIG_PATH = "/data/local/config.json"
 LOG_PATH    = "/data/local/mqtt_bridge.log"
@@ -1737,14 +1751,12 @@ def main():
     command_queue = collections.deque()
     command_event = threading.Event()
 
-    def _handle_shutdown(signum, _frame):
-        log("Received signal {} - shutting down".format(signum))
-        _shutdown_event.set()
-        command_event.set()
-
+    watcher = threading.Thread(target=_shutdown_watcher, args=(command_event,))
+    watcher.daemon = True
+    watcher.start()
     for _sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            signal.signal(_sig, _handle_shutdown)
+            signal.signal(_sig, _on_shutdown_signal)
         except Exception:
             pass
     poll_epcs_ref = [list(DEFAULT_EPCS)]
