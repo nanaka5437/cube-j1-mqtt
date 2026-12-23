@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import pathlib
+import re
 import zipfile
 
 
@@ -33,6 +34,14 @@ FILES = [
         "mode": "755",
     },
 ]
+
+
+VERSION_RE = re.compile(r"^[a-zA-Z0-9._+-]{1,64}$")
+
+
+def validate_version(version):
+    if not VERSION_RE.match(version or ""):
+        raise ValueError("Invalid version {!r} (allowed: [a-zA-Z0-9._+-], max 64 chars)".format(version))
 
 
 def sha256_file(path):
@@ -82,6 +91,7 @@ def main():
     output = pathlib.Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
+    validate_version(args.version)
     manifest = build_manifest(root, args.version)
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
