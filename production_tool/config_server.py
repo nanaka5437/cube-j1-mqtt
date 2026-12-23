@@ -67,6 +67,9 @@ PLACEHOLDER_SSID = "ssid"
 AVAHI_CONF_PATH = "/system/etc/avahi-daemon.conf"
 AVAHI_SERVICE_TYPE = "_cubej1-mqtt._tcp"
 AVAHI_PUBLISH_PID_PATH = "/data/local/avahi_publish.pid"
+# Written by an early version. This firmware's avahi-daemon does load it, and
+# then refuses our live registration of the same name.
+AVAHI_LEGACY_SERVICE_PATH = "/data/misc/avahi/services/cube-j1-mqtt.service"
 # This firmware's dbus-daemon listens on the Android-style socket path below instead of
 # the upstream default (/var/run/dbus/system_bus_socket), which is what avahi-publish-service
 # is linked against, so it must be told explicitly or it reports "Daemon not running".
@@ -1124,12 +1127,30 @@ def _avahi_publish_kill_running():
     if "avahi-publish" in cmdline:
         try:
             os.kill(pid, signal.SIGTERM)
+            # The daemon refuses a second registration of the same name, so
+            # let the old one go first.
+            for _ in range(20):
+                _reap_avahi_procs()
+                if not os.path.exists("/proc/{}".format(pid)):
+                    break
+                time.sleep(0.1)
         except Exception as e:
             log("avahi-publish-service kill pid={} failed: {}".format(pid, e))
     try:
         os.remove(AVAHI_PUBLISH_PID_PATH)
     except Exception:
         pass
+
+
+def _remove_legacy_avahi_service():
+    if not os.path.exists(AVAHI_LEGACY_SERVICE_PATH):
+        return
+    try:
+        os.remove(AVAHI_LEGACY_SERVICE_PATH)
+        log("removed legacy avahi service file")
+        time.sleep(2)   # avahi-daemon drops the name once inotify fires
+    except Exception as e:
+        log("legacy avahi service file remove failed: {}".format(e))
 
 
 def sync_avahi_publish(cfg):
@@ -1146,6 +1167,7 @@ def sync_avahi_publish(cfg):
         "version={}".format(version),
     ]
 
+    _remove_legacy_avahi_service()
     _avahi_publish_kill_running()
 
     _reap_avahi_procs()
