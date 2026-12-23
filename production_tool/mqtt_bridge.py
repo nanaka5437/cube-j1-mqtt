@@ -1062,12 +1062,21 @@ def _encode_remaining(n):
             break
     return buf
 
+_TEXT_TYPE = type(u"")
+
+def _to_utf8_bytes(s):
+    if isinstance(s, _TEXT_TYPE):
+        return s.encode("utf-8")
+    return s
+
 def _encode_str(s):
-    b = s.encode("utf-8")
+    b = _to_utf8_bytes(s)
     return struct.pack(">H", len(b)) + b
 
 MQTT_OUT_QUEUE_MAX = 200
+PING_INTERVAL = 25
 PING_RESPONSE_TIMEOUT = 20
+MQTT_SEND_TIMEOUT = 15
 
 def _byte_at(buf, index):
     b = buf[index]
@@ -1094,6 +1103,7 @@ class MQTTClient(object):
         # Set when a PINGREQ has gone out and its PINGRESP is still
         # outstanding; cleared by the receive thread.
         self._pending_ping_since = None
+        self._last_ping_sent = 0.0
 
     def start(self):
         """Connect in the background and keep reconnecting on failure.
@@ -1118,18 +1128,33 @@ class MQTTClient(object):
                                  last_error="MQTT connect failed: {}".format(e))
                     time.sleep(15)
                     continue
+            else:
+                now = time.time()
+                if (self._pending_ping_since is not None and
+                        now - self._pending_ping_since > PING_RESPONSE_TIMEOUT):
+                    self._drop_connection("PINGRESP timeout ({}s)".format(PING_RESPONSE_TIMEOUT),
+                                          expected_sock=self.sock)
+                    continue
+                if now - self._last_ping_sent >= PING_INTERVAL:
+                    self.ping()
+                    self._last_ping_sent = time.time()
             time.sleep(5)
 
-    def _drop_connection(self, reason):
+    def _drop_connection(self, reason, expected_sock=None):
+        sock = self.sock
+        if expected_sock is not None and sock is not expected_sock:
+            return
+        if sock is None:
+            return
+        self.sock = None
+        self._pending_ping_since = None
         log("MQTT connection dropped: {}".format(reason))
         write_status(mqtt_connected=False,
                      last_error="MQTT error: {}".format(reason))
         try:
-            if self.sock:
-                self.sock.close()
+            sock.close()
         except Exception:
             pass
-        self.sock = None
 
     def _queue(self, topic, payload, retain):
         self._out_queue.append((topic, payload, retain))
@@ -1137,87 +1162,100 @@ class MQTTClient(object):
             self._out_queue.popleft()
 
     def connect(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(30)
-        # Enable TCP keepalive where available
+        s = socket.create_connection((self.host, self.port), timeout=30)
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            # platform-specific options
-            for opt_name, opt_val in (('TCP_KEEPIDLE', 60), ('TCP_KEEPINTVL', 10), ('TCP_KEEPCNT', 3)):
-                if hasattr(socket, opt_name):
-                    try:
-                        s.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt_name), opt_val)
-                    except Exception:
-                        pass
+            # Enable TCP keepalive where available
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                # platform-specific options
+                for opt_name, opt_val in (('TCP_KEEPIDLE', 60), ('TCP_KEEPINTVL', 10), ('TCP_KEEPCNT', 3)):
+                    if hasattr(socket, opt_name):
+                        try:
+                            s.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt_name), opt_val)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+            flags = 0x02  # clean session
+            if self.username:
+                flags |= 0x80
+                if self.password:
+                    flags |= 0x40
+            if self.will_topic:
+                flags |= 0x04
+                if self.will_retain:
+                    flags |= 0x20
+
+            var_hdr = (b"\x00\x04MQTT"
+                       + b"\x04"
+                       + struct.pack("B", flags)
+                       + b"\x00\x3C")   # keep-alive 60s
+
+            # Payload order per MQTT 3.1.1 spec: client id, then will
+            # topic/message (if the will flag is set), then user/password.
+            payload = _encode_str(self.client_id)
+            if self.will_topic:
+                payload += _encode_str(self.will_topic)
+                payload += _encode_str(self.will_payload or "")
+            if self.username:
+                payload += _encode_str(self.username)
+                if self.password:
+                    payload += _encode_str(self.password)
+
+            remaining = var_hdr + payload
+            pkt = b"\x10" + _encode_remaining(len(remaining)) + remaining
+            s.sendall(pkt)
+
+            # read CONNACK
+            s.settimeout(10)
+            ack = b""
+            while len(ack) < 4:
+                chunk = s.recv(4 - len(ack))
+                if not chunk:
+                    break
+                ack += chunk
+            s.settimeout(None)
+
+            if len(ack) < 4 or (ack[0] if isinstance(ack[0], int) else ord(ack[0])) != 0x20:
+                raise RuntimeError("MQTT: bad CONNACK ({})".format(binascii.hexlify(ack)))
+            rc = ack[3] if isinstance(ack[3], int) else ord(ack[3])
+            if rc != 0:
+                raise RuntimeError("MQTT: connection refused code {}".format(rc))
         except Exception:
-            pass
-
-        s.connect((self.host, self.port))
-
-        flags = 0x02  # clean session
-        if self.username: flags |= 0x80
-        if self.password: flags |= 0x40
-        if self.will_topic:
-            flags |= 0x04
-            if self.will_retain:
-                flags |= 0x20
-
-        var_hdr = (b"\x00\x04MQTT"
-                   + b"\x04"
-                   + struct.pack("B", flags)
-                   + b"\x00\x3C")   # keep-alive 60s
-
-        # Payload order per MQTT 3.1.1 spec: client id, then will
-        # topic/message (if the will flag is set), then user/password.
-        payload = _encode_str(self.client_id)
-        if self.will_topic:
-            payload += _encode_str(self.will_topic)
-            payload += _encode_str(self.will_payload or "")
-        if self.username: payload += _encode_str(self.username)
-        if self.password: payload += _encode_str(self.password)
-
-        remaining = var_hdr + payload
-        pkt = b"\x10" + _encode_remaining(len(remaining)) + remaining
-        s.sendall(pkt)
-
-        # read CONNACK
-        s.settimeout(10)
-        ack = b""
-        while len(ack) < 4:
-            chunk = s.recv(4 - len(ack))
-            if not chunk:
-                break
-            ack += chunk
-        s.settimeout(None)
-
-        if len(ack) < 4 or (ack[0] if isinstance(ack[0], int) else ord(ack[0])) != 0x20:
-            raise RuntimeError("MQTT: bad CONNACK ({})".format(binascii.hexlify(ack)))
-        rc = ack[3] if isinstance(ack[3], int) else ord(ack[3])
-        if rc != 0:
-            raise RuntimeError("MQTT: connection refused code {}".format(rc))
+            try:
+                s.close()
+            except Exception:
+                pass
+            raise
 
         self.sock = s
         self._pending_ping_since = None
+        self._last_ping_sent = time.time()
         log("MQTT connected to {}:{}".format(self.host, self.port))
         write_status(mqtt_connected=True,
                      mqtt_host=self.host,
                      mqtt_port=self.port,
                      last_error="")
 
-        # The receive thread is bound to this specific socket, so a later
-        # reconnect's thread can never race the old one over self.sock.
-        rx = threading.Thread(target=self._recv_loop, args=(s,))
-        rx.daemon = True
-        rx.start()
+        try:
+            # The receive thread is bound to this specific socket, so a later
+            # reconnect's thread can never race the old one over self.sock.
+            rx = threading.Thread(target=self._recv_loop, args=(s,))
+            rx.daemon = True
+            rx.start()
 
-        self._subscribe_all()
+            self._subscribe_all()
 
-        # Republish "online" on every (re)connect - the broker only sends
-        # our will message ("offline") on an ungraceful disconnect, so the
-        # retained availability topic must be refreshed back to "online"
-        # each time we successfully reconnect.
-        if self.will_topic:
-            self.publish(self.will_topic, "online", retain=True)
+            # Republish "online" on every (re)connect - the broker only sends
+            # our will message ("offline") on an ungraceful disconnect, so the
+            # retained availability topic must be refreshed back to "online"
+            # each time we successfully reconnect.
+            if self.will_topic:
+                self.publish(self.will_topic, "online", retain=True)
+        except Exception as e:
+            self._drop_connection(e, expected_sock=s)
+            raise
 
         # flush any queued messages
         try:
@@ -1228,32 +1266,47 @@ class MQTTClient(object):
     def _make_pkt(self, topic, payload, retain=False):
         if isinstance(payload, dict):
             payload = json.dumps(payload, separators=(",", ":"))
-        topic_b = topic.encode("utf-8")
-        payload_b = payload.encode("utf-8") if isinstance(payload, str) else payload
+        topic_b = _to_utf8_bytes(topic)
+        payload_b = _to_utf8_bytes(payload)
         fixed = 0x30 | (0x01 if retain else 0x00)
         var_hdr = struct.pack(">H", len(topic_b)) + topic_b
         remaining = var_hdr + payload_b
         return struct.pack("B", fixed) + _encode_remaining(len(remaining)) + remaining
 
-    def _send_raw(self, pkt):
+    def _send_raw(self, pkt, sock=None):
         # Serialized: the connect thread publishes "online"/flushes the queue
         # while the main loop may be publishing measurements, and two
         # interleaved sendall() calls would corrupt the packet stream.
-        sock = self.sock
+        if sock is None:
+            sock = self.sock
         if not sock:
             raise RuntimeError("MQTT: not connected")
         with self._send_lock:
-            sock.sendall(pkt)
+            sent = 0
+            total = len(pkt)
+            deadline = time.time() + MQTT_SEND_TIMEOUT
+            while sent < total:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise socket.timeout("MQTT send timeout")
+                _, writable, _ = select.select([], [sock], [], remaining)
+                if not writable:
+                    raise socket.timeout("MQTT send timeout")
+                n = sock.send(pkt[sent:])
+                if n <= 0:
+                    raise RuntimeError("MQTT: socket closed during send")
+                sent += n
 
     def publish(self, topic, payload, retain=False):
-        if not self.sock:
+        sock = self.sock
+        if not sock:
             self._queue(topic, payload, retain)
             return
         try:
-            self._send_raw(self._make_pkt(topic, payload, retain))
+            self._send_raw(self._make_pkt(topic, payload, retain), sock=sock)
         except Exception as e:
             log("MQTT publish error: {}".format(e))
-            self._drop_connection(e)
+            self._drop_connection(e, expected_sock=sock)
             self._queue(topic, payload, retain)
 
     def _flush_queue(self):
@@ -1328,7 +1381,7 @@ class MQTTClient(object):
             log("MQTT receive error: {}".format(e))
         # A connection we already tore down elsewhere must not be reported twice.
         if self.sock is sock:
-            self._drop_connection("connection closed by broker")
+            self._drop_connection("connection closed by broker", expected_sock=sock)
 
     def _dispatch_publish(self, first_byte, body):
         if len(body) < 2:
@@ -1340,6 +1393,8 @@ class MQTTClient(object):
         topic = body[2:pos].decode("utf-8", "replace")
         if (first_byte >> 1) & 0x03:
             pos += 2   # packet identifier; only present above QoS 0
+            if len(body) < pos:
+                return
         payload = body[pos:].decode("utf-8", "replace")
         if not self.on_message:
             return
@@ -1349,19 +1404,21 @@ class MQTTClient(object):
             log("MQTT on_message error: {}".format(e))
 
     def ping(self):
-        if not self.sock:
+        sock = self.sock
+        if not sock:
             return
         if (self._pending_ping_since is not None and
                 time.time() - self._pending_ping_since > PING_RESPONSE_TIMEOUT):
-            self._drop_connection("PINGRESP timeout ({}s)".format(PING_RESPONSE_TIMEOUT))
+            self._drop_connection("PINGRESP timeout ({}s)".format(PING_RESPONSE_TIMEOUT),
+                                  expected_sock=sock)
             return
         try:
-            self._send_raw(b"\xC0\x00")
+            self._send_raw(b"\xC0\x00", sock=sock)
             if self._pending_ping_since is None:
                 self._pending_ping_since = time.time()
         except Exception as e:
             log("MQTT ping error: {}".format(e))
-            self._drop_connection(e)
+            self._drop_connection(e, expected_sock=sock)
 
 # ---------------------------------------------------------------------------
 # Home Assistant MQTT auto-discovery
@@ -1814,9 +1871,7 @@ def main():
                                  last_error="Wi-SUN reconnect failed: {}".format(e2))
                 consecutive_timeouts = 0
 
-            if time.time() - last_ping > 50:
-                mqtt.ping()
-                last_ping = time.time()
+            # Periodic PINGREQ / PINGRESP timeout is handled in MQTTClient._keepalive_loop.
 
             if time.time() - last_status_publish > 60:
                 publish_bridge_status(mqtt, device_id)
