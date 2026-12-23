@@ -307,6 +307,47 @@ def load_ota_status():
         ])
 
 
+_ota_lock = threading.Lock()
+MAX_OTA_UNCOMPRESSED_FILE_SIZE = 2 * 1024 * 1024
+MAX_OTA_UNCOMPRESSED_TOTAL_SIZE = 4 * 1024 * 1024
+
+
+def ota_script_running():
+    """True while the detached apply/rollback script is actually alive.
+
+    Deliberately not derived from ota_status.json: losing power mid-apply
+    leaves "applying" on disk forever, and trusting it would lock the user
+    out of both a retry and a rollback - exactly when they need one.
+    """
+    needle = OTA_APPLY_SCRIPT.encode("ascii")
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/{}/cmdline".format(entry), "rb") as f:
+                if needle in f.read():
+                    return True
+        except Exception:
+            pass   # the process exited while we were looking
+    return False
+
+
+def _safe_version_str(ver):
+    s = str(ver or "").strip()
+    return s if validate_version(s) else "unknown"
+
+
+def _read_zip_member_bounded(zf, rel_path, max_bytes):
+    info = zf.getinfo(rel_path)
+    if info.file_size > max_bytes:
+        raise ValueError("Uncompressed file too large: {}".format(rel_path))
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Uncompressed file exceeds limit: {}".format(rel_path))
+    return data
+
+
 def write_ota_status(state, message, version=None):
     status = collections.OrderedDict([
         ("state", state),
@@ -315,18 +356,21 @@ def write_ota_status(state, message, version=None):
     ])
     if version:
         status["version"] = version
-    tmp_path = OTA_STATUS_PATH + ".tmp"
+    directory = os.path.dirname(OTA_STATUS_PATH)
+    tmp_path = None
     try:
-        with open(tmp_path, "w") as f:
+        fd, tmp_path = tempfile.mkstemp(prefix=".ota_status.", suffix=".tmp", dir=directory)
+        with os.fdopen(fd, "w") as f:
             json.dump(status, f, indent=2)
             f.write("\n")
         os.rename(tmp_path, OTA_STATUS_PATH)
     except Exception as e:
         log("ota status write failed: {}".format(e))
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 def load_current_version():
@@ -487,7 +531,7 @@ def validate_ota_package(package_path):
         if "manifest.json" not in names:
             raise ValueError("manifest.json is missing")
 
-        manifest = json_loads_zip(zf.read("manifest.json"))
+        manifest = json_loads_zip(_read_zip_member_bounded(zf, "manifest.json", 64 * 1024))
         if manifest.get("name") != "cube-j1-mqtt":
             raise ValueError("Unsupported package name")
         if int(manifest.get("format", 0)) != 1:
@@ -505,6 +549,7 @@ def validate_ota_package(package_path):
             raise ValueError("manifest files must not be empty")
 
         seen_targets = set()
+        total_uncompressed = 0
         for item in files:
             rel_path = str(item.get("path", ""))
             install_to = str(item.get("install_to", ""))
@@ -513,13 +558,18 @@ def validate_ota_package(package_path):
 
             if install_to not in OTA_ALLOWED_TARGETS:
                 raise ValueError("Install target is not allowed: {}".format(install_to))
+            if install_to in seen_targets:
+                raise ValueError("Duplicate install target: {}".format(install_to))
             if OTA_ALLOWED_TARGETS[install_to]["rel_path"] != rel_path:
                 raise ValueError("Path does not match install target: {}".format(rel_path))
             if rel_path not in names:
                 raise ValueError("Package file is missing: {}".format(rel_path))
             if mode not in ("644", "755"):
                 raise ValueError("Unsupported file mode for {}: {}".format(rel_path, mode))
-            data = zf.read(rel_path)
+            data = _read_zip_member_bounded(zf, rel_path, MAX_OTA_UNCOMPRESSED_FILE_SIZE)
+            total_uncompressed += len(data)
+            if total_uncompressed > MAX_OTA_UNCOMPRESSED_TOTAL_SIZE:
+                raise ValueError("Total uncompressed OTA package size exceeds limit")
             actual_sha = hashlib.sha256(data).hexdigest()
             if actual_sha != expected_sha:
                 raise ValueError("SHA-256 mismatch for {}".format(rel_path))
@@ -538,7 +588,7 @@ def stage_ota_package(package_path, manifest):
             rel_path = str(item.get("path"))
             target = os.path.join(OTA_STAGING_DIR, rel_path)
             with open(target, "wb") as f:
-                f.write(zf.read(rel_path))
+                f.write(_read_zip_member_bounded(zf, rel_path, MAX_OTA_UNCOMPRESSED_FILE_SIZE))
             os.chmod(target, int(str(item.get("mode", "755")), 8))
 
         manifest_path = os.path.join(OTA_STAGING_DIR, "manifest.json")
@@ -598,8 +648,7 @@ def start_ota_apply(manifest):
         "restore_backups() {",
         "  for TARGET in $RESTORE_LIST; do",
         "    if [ -f \"$TARGET.bak\" ]; then",
-        "      cp \"$TARGET.bak\" \"$TARGET\"",
-        "      chmod 755 \"$TARGET\"",
+        "      cp -p \"$TARGET.bak\" \"$TARGET\"",
         "    fi",
         "  done",
         "}",
@@ -628,7 +677,7 @@ def start_ota_apply(manifest):
         staged = os.path.join(OTA_STAGING_DIR, rel_path)
         tmp_target = install_to + ".ota"
         lines.extend([
-            "cp {} {} || fail {}".format(shell_quote(install_to), shell_quote(install_to + ".bak"), shell_quote("backup " + rel_path)),
+            "cp -p {} {} || fail {}".format(shell_quote(install_to), shell_quote(install_to + ".bak"), shell_quote("backup " + rel_path)),
             "RESTORE_LIST=\"$RESTORE_LIST {}\"".format(install_to),
             "cp {} {} || fail {}".format(shell_quote(staged), shell_quote(tmp_target), shell_quote("copy " + rel_path)),
             "chmod {} {} || fail {}".format(mode, shell_quote(tmp_target), shell_quote("chmod " + rel_path)),
@@ -640,6 +689,7 @@ def start_ota_apply(manifest):
         "echo {} > {} || fail {}".format(shell_quote(version), shell_quote(OTA_VERSION_PATH), shell_quote("write version")),
         "/usr/bin/python /data/local/config_server.py --sync-avahi >> $LOG 2>&1 || fail {}".format(shell_quote("sync avahi")),
     ])
+    lines.append("rm -rf {} 2>/dev/null".format(shell_quote(OTA_STAGING_DIR)))
     lines.extend("start {} >/dev/null 2>&1".format(svc) for svc in immediate_services)
     lines.extend(shell_status_heredoc("success", "OTA update applied; services restarted", version))
     lines.append("echo \"[$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')] apply success version={}\" >> $LOG".format(version))
@@ -659,6 +709,7 @@ def start_ota_apply(manifest):
 def start_ota_rollback():
     backed_up_targets = sorted(t for t in OTA_ALLOWED_TARGETS if os.path.isfile(t + ".bak"))
     immediate_services, deferred_services = ota_restart_services(backed_up_targets)
+    current_ver = _safe_version_str(load_current_version())
 
     lines = [
         "#!/system/bin/sh",
@@ -668,7 +719,7 @@ def start_ota_rollback():
         "  MSG=\"$1\"",
         "  echo \"[$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')] manual rollback failed: $MSG\" >> $LOG",
         "  cat > $STATUS <<JSON",
-        "{\"state\":\"failed\",\"message\":\"Manual rollback failed: $MSG\",\"updated_at\":\"$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')\",\"version\":\"" + load_current_version() + "\"}",
+        "{\"state\":\"failed\",\"message\":\"Manual rollback failed: $MSG\",\"updated_at\":\"$(TZ=JST-9 date '+%Y-%m-%d %H:%M:%S')\",\"version\":\"" + current_ver + "\"}",
         "JSON",
     ]
     lines.extend("  start {} >/dev/null 2>&1".format(svc) for svc in immediate_services)
@@ -685,8 +736,7 @@ def start_ota_rollback():
     for install_to in backed_up_targets:
         lines.extend([
             "if [ -f {} ]; then".format(shell_quote(install_to + ".bak")),
-            "  cp {} {} || fail {}".format(shell_quote(install_to + ".bak"), shell_quote(install_to), shell_quote("restore " + install_to)),
-            "  chmod 755 {} || fail {}".format(shell_quote(install_to), shell_quote("chmod " + install_to)),
+            "  cp -p {} {} || fail {}".format(shell_quote(install_to + ".bak"), shell_quote(install_to), shell_quote("restore " + install_to)),
             "fi",
         ])
     lines.extend([
@@ -694,7 +744,8 @@ def start_ota_rollback():
             shell_quote(OTA_VERSION_PATH + ".bak"),
             shell_quote(OTA_VERSION_PATH + ".bak"),
             shell_quote(OTA_VERSION_PATH)),
-        "ROLLED_BACK_VERSION=$(cat {} 2>/dev/null)".format(shell_quote(OTA_VERSION_PATH)),
+        "ROLLED_BACK_VERSION=$(tr -cd 'a-zA-Z0-9._+-' < {} 2>/dev/null)".format(shell_quote(OTA_VERSION_PATH)),
+        "[ -n \"$ROLLED_BACK_VERSION\" ] || ROLLED_BACK_VERSION=\"unknown\"",
         "/usr/bin/python /data/local/config_server.py --sync-avahi >> $LOG 2>&1 || fail {}".format(shell_quote("sync avahi")),
     ])
     lines.extend("start {} >/dev/null 2>&1".format(svc) for svc in immediate_services)
@@ -1392,10 +1443,19 @@ class ConfigHandler(BaseHTTPRequestHandler):
             if params is None:
                 return
             active_section = normalize_section_name(params.get("next_section", ["maintenance"])[0], "maintenance")
-            if not has_ota_backup():
-                self._send(400, self._render_form(errors=["No OTA backup is available to roll back to"], message="Rollback failed", active_section=active_section))
+            if not _ota_lock.acquire(False):
+                self._send(409, self._render_form(errors=["Another OTA operation is already in progress"], message="Rollback busy", active_section=active_section))
                 return
-            start_ota_rollback()
+            try:
+                if ota_script_running():
+                    self._send(409, self._render_form(errors=["An OTA update is currently being applied"], message="Rollback busy", active_section=active_section))
+                    return
+                if not has_ota_backup():
+                    self._send(400, self._render_form(errors=["No OTA backup is available to roll back to"], message="Rollback failed", active_section=active_section))
+                    return
+                start_ota_rollback()
+            finally:
+                _ota_lock.release()
             self._send(200, self._render_form(message="OTA rollback accepted. Services will restart.", active_section=active_section))
             return
         if path == "/config/import":
@@ -1699,6 +1759,14 @@ setup access point comes back on the next boot.</p>
                 active_section="maintenance"))
             return
 
+        if not _ota_lock.acquire(False):
+            self._send(409, self._render_form(
+                errors=["Another OTA operation is already in progress"],
+                message="OTA upload busy",
+                active_section="maintenance"))
+            return
+        # Everything from here on must stay inside the try: its finally is
+        # what releases _ota_lock.
         try:
             form = cgi.FieldStorage(
                 fp=self.rfile,
@@ -1708,6 +1776,12 @@ setup access point comes back on the next boot.</p>
                     "CONTENT_TYPE": ctype,
                     "CONTENT_LENGTH": str(length),
                 })
+            if ota_script_running():
+                self._send(409, self._render_form(
+                    errors=["An OTA update is currently being applied"],
+                    message="OTA upload busy",
+                    active_section="maintenance"))
+                return
             if "package" not in form.keys():
                 raise ValueError("No OTA package was uploaded")
             active_section = normalize_section_name(form_value(form, "next_section", "maintenance"), "maintenance")
@@ -1738,7 +1812,14 @@ setup access point comes back on the next boot.</p>
                     pass
                 raise
 
-            manifest = validate_ota_package(OTA_UPLOAD_PATH)
+            try:
+                manifest = validate_ota_package(OTA_UPLOAD_PATH)
+            except Exception:
+                try:
+                    os.unlink(OTA_UPLOAD_PATH)
+                except Exception:
+                    pass
+                raise
             stage_ota_package(OTA_UPLOAD_PATH, manifest)
             version = str(manifest.get("version", ""))
             write_ota_status("uploaded", "OTA package uploaded and validated", version)
@@ -1748,6 +1829,8 @@ setup access point comes back on the next boot.</p>
             log("ota upload failed: {}".format(e))
             write_ota_status("failed", "OTA upload failed: {}".format(e))
             self._send(400, self._render_form(errors=[str(e)], message="OTA upload failed", active_section="maintenance"))
+        finally:
+            _ota_lock.release()
 
     def _render_form(self, message=None, errors=None, active_section="status"):
         cfg = load_config()
