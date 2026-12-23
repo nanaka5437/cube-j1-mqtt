@@ -305,6 +305,26 @@ MAX_OTA_UNCOMPRESSED_FILE_SIZE = 2 * 1024 * 1024
 MAX_OTA_UNCOMPRESSED_TOTAL_SIZE = 4 * 1024 * 1024
 
 
+def ota_script_running():
+    """True while the detached apply/rollback script is actually alive.
+
+    Deliberately not derived from ota_status.json: losing power mid-apply
+    leaves "applying" on disk forever, and trusting it would lock the user
+    out of both a retry and a rollback - exactly when they need one.
+    """
+    needle = OTA_APPLY_SCRIPT.encode("ascii")
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/{}/cmdline".format(entry), "rb") as f:
+                if needle in f.read():
+                    return True
+        except Exception:
+            pass   # the process exited while we were looking
+    return False
+
+
 def _safe_version_str(ver):
     s = str(ver or "").strip()
     return s if validate_version(s) else "unknown"
@@ -1308,7 +1328,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
                 self._send(409, self._render_form(errors=["Another OTA operation is already in progress"], message="Rollback busy", active_section=active_section))
                 return
             try:
-                if load_ota_status().get("state") == "applying":
+                if ota_script_running():
                     self._send(409, self._render_form(errors=["An OTA update is currently being applied"], message="Rollback busy", active_section=active_section))
                     return
                 if not has_ota_backup():
@@ -1530,19 +1550,6 @@ setup access point comes back on the next boot.</p>
                 active_section="maintenance"))
             return
 
-        if not _ota_lock.acquire(False):
-            self._send(409, self._render_form(
-                errors=["Another OTA operation is already in progress"],
-                message="OTA upload busy",
-                active_section="maintenance"))
-            return
-        if load_ota_status().get("state") == "applying":
-            _ota_lock.release()
-            self._send(409, self._render_form(
-                errors=["An OTA update is currently being applied"],
-                message="OTA upload busy",
-                active_section="maintenance"))
-            return
         try:
             form = cgi.FieldStorage(
                 fp=self.rfile,
@@ -1614,6 +1621,14 @@ setup access point comes back on the next boot.</p>
                 active_section="maintenance"))
             return
 
+        if not _ota_lock.acquire(False):
+            self._send(409, self._render_form(
+                errors=["Another OTA operation is already in progress"],
+                message="OTA upload busy",
+                active_section="maintenance"))
+            return
+        # Everything from here on must stay inside the try: its finally is
+        # what releases _ota_lock.
         try:
             form = cgi.FieldStorage(
                 fp=self.rfile,
@@ -1623,6 +1638,12 @@ setup access point comes back on the next boot.</p>
                     "CONTENT_TYPE": ctype,
                     "CONTENT_LENGTH": str(length),
                 })
+            if ota_script_running():
+                self._send(409, self._render_form(
+                    errors=["An OTA update is currently being applied"],
+                    message="OTA upload busy",
+                    active_section="maintenance"))
+                return
             if "package" not in form.keys():
                 raise ValueError("No OTA package was uploaded")
             active_section = normalize_section_name(form_value(form, "next_section", "maintenance"), "maintenance")
