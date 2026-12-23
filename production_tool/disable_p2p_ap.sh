@@ -11,6 +11,20 @@
 #                                    a captive-portal "sign in" prompt instead
 #                                    of quietly falling back to mobile data.
 # Home network configured         -> disable the AP, as before.
+#
+# This AP's WPA2 passphrase is the fixed value "12345678" (verified on a real
+# device 2026-08-02). An earlier version of this script claimed the passphrase
+# was unobtainable because it derives from an OEM-encrypted property
+# (ro.default.p2p.pwd.enc.b64); that was an untested inference, and wrong.
+#
+# Because that passphrase is a published constant, everything reachable over
+# this AP is reachable by anyone within radio range. That is why the AP is shut
+# off the moment it is no longer needed, and why config_server.py serves only
+# the Wi-Fi form - not status, config, logs or OTA - to clients arriving on it.
+#
+# The file is still called disable_p2p_ap.sh, and its init service is still
+# disable_p2p_ap, purely so OTA can keep updating it: OTA may only overwrite
+# files at paths already present on the device (see readme).
 
 LOG=/data/local/cubej1_p2p_ap.log
 LOG_MAX_BYTES=262144
@@ -35,31 +49,56 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"
 }
 
+# Is $1 a live instance of this script? The lock lives on persistent storage,
+# so after a power cut its PID may belong to an unrelated process (or to us).
+is_other_instance() {
+    [ -n "$1" ] && [ "$1" != "$$" ] || return 1
+    [ -r "/proc/$1/cmdline" ] || return 1
+    case "$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline")" in
+        *disable_p2p_ap.sh*) return 0 ;;
+    esac
+    return 1
+}
+
+# Waits for a running instance instead of giving up: config_server.py re-runs
+# this script right after saving Wi-Fi credentials, and that run has to act on
+# the new config even if the boot-time run is still busy with the old one.
 acquire_lock() {
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        echo "$$" > "$LOCK_DIR/pid"
-        trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
-        return 0
-    fi
-    if [ -f "$LOCK_DIR/pid" ]; then
+    waited=0
+    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-        if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
-            rm -rf "$LOCK_DIR"
-            if mkdir "$LOCK_DIR" 2>/dev/null; then
-                echo "$$" > "$LOCK_DIR/pid"
-                trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
-                return 0
-            fi
+        if [ -z "$old_pid" ]; then
+            # Either its owner is about to write the PID, or it died first.
+            sleep 1
+            old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
         fi
-    fi
-    log "another disable_p2p_ap.sh instance is already running; exiting"
-    exit 0
+        if ! is_other_instance "$old_pid"; then
+            log "removing stale lock (pid=${old_pid:-none})"
+            rm -rf "$LOCK_DIR"
+            [ -e "$LOCK_DIR" ] && { log "cannot remove $LOCK_DIR - continuing without lock"; return 0; }
+            continue
+        fi
+        if [ "$waited" -ge 150 ]; then
+            log "another instance (pid=$old_pid) is still running; exiting"
+            exit 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    echo "$$" > "$LOCK_DIR/pid"
+    trap 'rm -rf "$LOCK_DIR"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 }
 
 # ---------------------------------------------------------------------------
 # Is a real home network configured?
 # ---------------------------------------------------------------------------
 
+# The wpa_supplicant.conf shipped on the USB stick carries a placeholder
+# ssid="ssid"; treat that, an empty ssid and a missing file all as "not set up
+# yet", so an untouched install lands in setup mode instead of disabling the
+# only AP the user could have reached it on.
 configured_ssid() {
     sed -n '/^[[:space:]]*#/d; s/^[[:space:]]*ssid="\([^"]*\)".*$/\1/p' "$WPA_CONF" 2>/dev/null | head -n 1
 }
@@ -76,6 +115,9 @@ wifi_configured() {
 ensure_p2p_disabled_config() {
     if [ -f "$WPA_CONF" ] && ! grep -q '^[[:space:]]*p2p_disabled=1' "$WPA_CONF"; then
         log "adding p2p_disabled=1 to wpa_supplicant.conf"
+        # Set through wpa_cli, not by editing the file: this build runs with
+        # update_config=1 and rewrites the file on its own, silently dropping
+        # hand-made edits.
         if ! $WPA_CLI -i wlan0 set p2p_disabled 1 >/dev/null 2>&1; then
             log "warning: wpa_cli set p2p_disabled 1 failed"
         fi
@@ -173,6 +215,12 @@ wait_for_p2p_iface() {
 }
 
 start_setup_dns() {
+    # The OEM starts dnsmasq with --dhcp-range only, so it hands out an address
+    # and nothing else. A phone's captive-portal probe then resolves nowhere,
+    # the network is marked "no internet", and traffic silently goes to mobile
+    # data instead - which is exactly what made the setup page unreachable in
+    # testing. Replacing it with one that answers every name with our own
+    # address is what turns this into a real captive portal.
     old_pids="$(p2p_dnsmasq_pids)"
     for pid in $old_pids; do
         log "replacing OEM dnsmasq (pid=$pid) for setup mode"
@@ -206,9 +254,17 @@ start_setup_dns() {
             --interface="$SETUP_AP_IFACE" \
             --except-interface=lo \
             --bind-interfaces >/dev/null 2>&1 &
-    new_pid=$!
     sleep 1
-    if kill -0 "$new_pid" 2>/dev/null; then
+    # Looked up rather than taken from $!: dnsmasq daemonizes, so the process
+    # started above has already exited by now even when all is well.
+    new_pid=""
+    for pid in $(p2p_dnsmasq_pids); do
+        case " $(echo $old_pids) " in
+            *" $pid "*) ;;
+            *) new_pid=$pid ;;
+        esac
+    done
+    if [ -n "$new_pid" ]; then
         log "setup-mode dnsmasq running (pid=$new_pid, DHCP + wildcard DNS on $SETUP_AP_IFACE)"
     else
         log "setup-mode dnsmasq failed to start - falling back to OEM DHCP only"
