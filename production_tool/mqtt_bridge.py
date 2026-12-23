@@ -1770,7 +1770,8 @@ def publish_measurements(mqtt, device_id, m, retain=False):
         send("effective_digits", str(m["effective_digits"]))
     for key in TEXT_MEASUREMENT_KEYS:
         if key in m and m[key] is not None:
-            send(key, str(m[key]))
+            # Not str(): it raises on non-ASCII text under Python 2.
+            send(key, m[key])
 
 def publish_bridge_status(mqtt, device_id):
     base = "cubej/{}".format(device_id)
