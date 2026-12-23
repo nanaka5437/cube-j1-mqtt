@@ -1032,7 +1032,8 @@ def read_erxudp(fd, timeout=15, expected_tid=None):
                 try:
                     expected_len = int(parts[-2], 16)
                 except ValueError:
-                    log("ERXUDP invalid datalen field: {}".format(parts[-2]))
+                    # {!r}: a garbled line is non-ASCII, which "{}" rejects on Python 2.
+                    log("ERXUDP invalid datalen field: {!r}".format(parts[-2]))
                     continue
                 try:
                     frame = bytearray(binascii.unhexlify(hex_data))
