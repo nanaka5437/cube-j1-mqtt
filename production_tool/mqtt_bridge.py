@@ -168,7 +168,12 @@ def serial_log(direction, data):
     if isinstance(data, bytes):
         data = data.decode("ascii", "replace")
     ts = now_str()
-    line = "[{}] {} {}\n".format(ts, direction, data.rstrip("\r\n"))
+    try:
+        line = "[{}] {} {}\n".format(ts, direction, data.rstrip("\r\n"))
+    except UnicodeError:
+        # Python 2 can't format the binary parts of an SKSENDTO exchange into
+        # a byte string. Skip the line: logging must never break serial I/O.
+        return
     with _log_lock:
         if not _serial_log_file:
             return
