@@ -1288,12 +1288,23 @@ class MQTTClient(object):
         write_status(mqtt_connected=False,
                      last_error="MQTT error: {}".format(reason))
         try:
+            # close() alone does not wake the receive thread's recv(), and on
+            # Python 2 the connection stays open for as long as that runs.
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
             sock.close()
         except Exception:
             pass
 
     def _queue(self, topic, payload, retain):
         with self._queue_lock:
+            # Only the newest value of a topic matters once we are back, and
+            # keeping them all would push discovery messages out.
+            for item in list(self._out_queue):
+                if item[0] == topic:
+                    self._out_queue.remove(item)
             self._out_queue.append((topic, payload, retain))
             while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
                 self._out_queue.popleft()
@@ -1457,7 +1468,8 @@ class MQTTClient(object):
                 self._send_raw(self._make_pkt(topic, payload, retain))
             except Exception as e:
                 with self._queue_lock:
-                    self._out_queue.appendleft(item)
+                    if not any(queued[0] == topic for queued in self._out_queue):
+                        self._out_queue.appendleft(item)
                     while len(self._out_queue) > MQTT_OUT_QUEUE_MAX:
                         self._out_queue.pop()
                 log("MQTT queued publish failed: {}".format(e))
@@ -1575,9 +1587,10 @@ class MQTTClient(object):
                                   expected_sock=sock)
             return
         try:
-            self._send_raw(b"\xC0\x00", sock=sock)
+            # Set first: the receive thread may clear it before send returns.
             if self._pending_ping_since is None:
                 self._pending_ping_since = monotonic_time()
+            self._send_raw(b"\xC0\x00", sock=sock)
         except Exception as e:
             log("MQTT ping error: {}".format(e))
             self._drop_connection(e, expected_sock=sock)
