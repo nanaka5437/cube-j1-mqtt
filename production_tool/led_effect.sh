@@ -49,7 +49,11 @@ led_save() {
     [ -r "$LED_G" ] && orig_g=$(cat "$LED_G" 2>/dev/null)
     [ -r "$LED_B" ] && orig_b=$(cat "$LED_B" 2>/dev/null)
     led_saved=1
-    trap 'led_restore' EXIT INT TERM
+    # A trapped signal does not end the script by itself, so exit explicitly
+    # and let the EXIT trap restore the LED.
+    trap 'led_restore' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 }
 
 led_restore() {
