@@ -261,9 +261,9 @@ def validate_config_values(cfg):
         errors.append("mqtt_port must be between 1 and 65535")
     if cfg.get("poll_interval", 0) < 30:
         errors.append("poll_interval must be 30 seconds or more (Wi-SUN duty cycle limit)")
-    if not str(cfg.get("web_user", "")):
+    if not to_native_str(cfg.get("web_user", "")):
         errors.append("web_user must not be empty")
-    if not str(cfg.get("serial_port", "")).strip():
+    if not to_native_str(cfg.get("serial_port", "")).strip():
         errors.append("serial_port must not be empty")
     if cfg.get("log_max_bytes", 0) < 65536:
         errors.append("log_max_bytes must be at least 65536 (64KB)")
@@ -597,8 +597,15 @@ def stage_ota_package(package_path, manifest):
             f.write("\n")
 
 
+def to_native_str(value):
+    """str() that also accepts non-ASCII text on Python 2 (as UTF-8 bytes)."""
+    if isinstance(value, type(u"")) and not isinstance(value, str):
+        return value.encode("utf-8")
+    return str(value)
+
+
 def shell_quote(s):
-    return "'" + str(s).replace("'", "'\"'\"'") + "'"
+    return "'" + to_native_str(s).replace("'", "'\"'\"'") + "'"
 
 
 def make_status_json(state, message, version):
@@ -768,7 +775,7 @@ def start_ota_rollback():
 
 
 def html_escape(s):
-    return _html_escape("" if s is None else str(s), quote=True)
+    return _html_escape("" if s is None else to_native_str(s), quote=True)
 
 
 def normalize_section_name(value, default="status"):
@@ -1100,7 +1107,7 @@ def apply_adb_setting(enabled):
 
 
 def sanitize_hostname(value):
-    name = re.sub(r"[^A-Za-z0-9-]", "-", str(value or "")).strip("-")
+    name = re.sub(r"[^A-Za-z0-9-]", "-", to_native_str(value or "")).strip("-")
     return name.lower() or "cubej1"
 
 
@@ -1136,7 +1143,7 @@ def sync_avahi_publish(cfg):
     # avahi-daemon only reads service files from /etc/avahi/services, which lives on
     # the read-only system partition, so the service is registered live over D-Bus
     # via avahi-publish-service instead of dropping a static .service file.
-    device_id = str(cfg.get("device_id", "cubej1") or "cubej1")
+    device_id = to_native_str(cfg.get("device_id", "cubej1") or "cubej1")
     port = int(cfg.get("web_port", 8080))
     version = load_current_version() or "unknown"
     txt_records = [
@@ -1286,8 +1293,8 @@ class ConfigHandler(BaseHTTPRequestHandler):
 
     def _authorized(self):
         cfg = self.server.config
-        user = str(cfg.get("web_user", "admin"))
-        password = str(cfg.get("web_pass", "cubej1"))
+        user = to_native_str(cfg.get("web_user", "admin"))
+        password = to_native_str(cfg.get("web_pass", "cubej1"))
         header = self.headers.get("Authorization", "")
         if not header.startswith("Basic "):
             return False
