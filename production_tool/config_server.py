@@ -1770,10 +1770,14 @@ summary {{ cursor: pointer; font-weight: 600; }}
     }}
 
     function refreshLog(url, boxId) {{
-        fetch(url).then(function(r) {{ return r.text(); }}).then(function(text) {{
+        if (!document.getElementById(boxId)) return;
+        fetch(url).then(function(r) {{
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.text();
+        }}).then(function(text) {{
             var box = document.getElementById(boxId);
             if (!box) return;
-            if (!text || text === "No log yet") {{
+            if (!text || text.trim() === "No log yet") {{
                 box.innerHTML = '<p class="muted">No log yet.</p>';
                 return;
             }}
@@ -1789,14 +1793,16 @@ summary {{ cursor: pointer; font-weight: 600; }}
 
     function refreshLogs() {{
         refreshLog("/mqtt_bridge.log", "bridge-log-box");
-        refreshLog("/serial.log", "serial-log-box");
+        if (document.getElementById("serial-log-box")) {{
+            refreshLog("/serial.log", "serial-log-box");
+        }}
     }}
 
     function updateLogPolling() {{
         if (activeSection === "logs") {{
             refreshLogs();
             if (!logTimer) {{
-                logTimer = setInterval(refreshLogs, 1000);
+                logTimer = setInterval(refreshLogs, 5000);
             }}
         }} else if (logTimer) {{
             clearInterval(logTimer);
