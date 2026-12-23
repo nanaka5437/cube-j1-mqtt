@@ -267,6 +267,15 @@ def validate_config_values(cfg):
         errors.append("serial_port must not be empty")
     if cfg.get("log_max_bytes", 0) < 65536:
         errors.append("log_max_bytes must be at least 65536 (64KB)")
+    elif cfg.get("log_max_bytes", 0) > 100 * 1024 * 1024:
+        errors.append("log_max_bytes must be 104857600 (100MB) or less")
+    if cfg.get("poll_interval", 0) > 86400:
+        errors.append("poll_interval must be 86400 seconds (1 day) or less")
+    # Same character set as mqtt_bridge._sanitize_device_id().
+    device_id = cfg.get("device_id") or "cubej1"
+    if (not isinstance(device_id, (str, type(u"")))
+            or not re.match(r"^[A-Za-z0-9_-]+\Z", device_id)):
+        errors.append("device_id may only contain letters, digits, '_' and '-'")
 
     for key, (low, high) in sorted(TUNING_RANGES.items()):
         value = cfg.get(key)
