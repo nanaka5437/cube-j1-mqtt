@@ -10,6 +10,7 @@ from __future__ import print_function
 import base64
 import collections
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -355,21 +356,54 @@ def get_disk_free(path):
         return ""
 
 
+_wpa_cli_lock = threading.Lock()
+
+
+def _const_time_eq(a, b):
+    if hasattr(hmac, "compare_digest"):
+        try:
+            return hmac.compare_digest(a, b)
+        except TypeError:
+            pass
+    if len(a) != len(b):
+        return False
+    diff = 0
+    for x, y in zip(a, b):
+        diff |= ord(x) ^ ord(y)
+    return diff == 0
+
+
+def _is_root_mounted_ro():
+    # The last "/" entry wins: a "rootfs / rootfs rw" line can precede the
+    # real root filesystem.
+    opts = []
+    try:
+        with open("/proc/mounts", "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4 and parts[1] == "/":
+                    opts = parts[3].split(",")
+    except Exception:
+        pass
+    return "ro" in opts
+
+
 def get_wifi_status():
     # wpa_cli creates a reply socket using the caller's umask; under the
     # service's default (restrictive) umask, wpa_supplicant (running as a
     # different user) can't connect back to deliver the reply and the
     # command times out, so relax the umask just for this call.
-    tmp_path = "/data/local/.wifi_status.tmp"
-    old_umask = os.umask(0)
-    try:
-        os.system("wpa_cli -p /data/misc/wifi/sockets -i wlan0 status > {} 2>&1".format(shell_quote(tmp_path)))
-    except Exception:
-        return {}
-    finally:
-        os.umask(old_umask)
+    tmp_path = None
     result = {}
     try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".wifi_status.", suffix=".tmp", dir="/data/local")
+        os.close(fd)
+        with _wpa_cli_lock:
+            old_umask = os.umask(0)
+            try:
+                os.system("wpa_cli -p /data/misc/wifi/sockets -i wlan0 status > {} 2>&1".format(shell_quote(tmp_path)))
+            finally:
+                os.umask(old_umask)
         with open(tmp_path) as f:
             output = f.read()
         for line in output.splitlines():
@@ -381,6 +415,12 @@ def get_wifi_status():
                 result["mac_address"] = line[len("address="):].strip()
     except Exception:
         pass
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
     return result
 
 
@@ -811,6 +851,8 @@ def write_wifi(ssid, psk):
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
+        os.chmod(tmp_path, 0o660)
+        os.system("chown system:wifi {}".format(shell_quote(tmp_path)))
         os.rename(tmp_path, WPA_CONF_PATH)
     except Exception:
         try:
@@ -818,15 +860,14 @@ def write_wifi(ssid, psk):
         except Exception:
             pass
         raise
-    os.system("chmod 660 {}".format(shell_quote(WPA_CONF_PATH)))
-    os.system("chown system:wifi {}".format(shell_quote(WPA_CONF_PATH)))
     # Relaxed umask for the same reason as get_wifi_status(): wpa_supplicant
     # runs as another user and must be able to reply on the control socket.
-    old_umask = os.umask(0)
-    try:
-        os.system("wpa_cli -p {} -i wlan0 reconfigure >/dev/null 2>&1".format(shell_quote(WPA_SOCKETS)))
-    finally:
-        os.umask(old_umask)
+    with _wpa_cli_lock:
+        old_umask = os.umask(0)
+        try:
+            os.system("wpa_cli -p {} -i wlan0 reconfigure >/dev/null 2>&1".format(shell_quote(WPA_SOCKETS)))
+        finally:
+            os.umask(old_umask)
     log("wifi credentials written for ssid={!r}".format(ssid))
 
 
@@ -1032,6 +1073,7 @@ def sync_avahi_publish(cfg):
 
     _avahi_publish_kill_running()
 
+    _reap_avahi_procs()
     name = "Cube J1 MQTT {}".format(device_id)
     cmd = ["avahi-publish-service", "--no-fail", "-s", name, AVAHI_SERVICE_TYPE, str(port)] + txt_records
     env = dict(os.environ)
@@ -1047,6 +1089,8 @@ def sync_avahi_publish(cfg):
                 env=env, preexec_fn=os.setsid, close_fds=True)
         finally:
             os.close(devnull)
+        with _avahi_proc_lock:
+            _avahi_procs.append(proc)
         with open(AVAHI_PUBLISH_PID_PATH, "w") as f:
             f.write(str(proc.pid))
         log("avahi-publish-service started pid={} name={} port={}".format(proc.pid, name, port))
@@ -1054,6 +1098,19 @@ def sync_avahi_publish(cfg):
     except Exception as e:
         log("avahi-publish-service failed to start: {}".format(e))
         return False
+
+
+_avahi_procs = []
+_avahi_proc_lock = threading.Lock()
+
+
+def _reap_avahi_procs():
+    with _avahi_proc_lock:
+        alive = []
+        for proc in _avahi_procs:
+            if proc.poll() is None:
+                alive.append(proc)
+        _avahi_procs[:] = alive
 
 
 def sync_avahi(cfg):
@@ -1090,16 +1147,32 @@ def sync_avahi_hostname(device_id):
     if not changed:
         return False
 
+    was_ro = _is_root_mounted_ro()
+    tmp_path = None
     try:
+        # Unconditional (a no-op when already rw): was_ro only decides
+        # whether to restore ro, so misreading it can't block the update.
         os.system("mount -o rw,remount / >/dev/null 2>&1")
-        with open(AVAHI_CONF_PATH, "w") as f:
+        directory = os.path.dirname(AVAHI_CONF_PATH)
+        fd, tmp_path = tempfile.mkstemp(prefix=".avahi.", suffix=".tmp", dir=directory)
+        with os.fdopen(fd, "w") as f:
             f.writelines(lines)
-        os.chmod(AVAHI_CONF_PATH, 0o644)
+        os.chmod(tmp_path, 0o644)
+        os.rename(tmp_path, AVAHI_CONF_PATH)
+        tmp_path = None
         log("avahi host-name set to {}".format(hostname))
         return True
     except Exception as e:
         log("avahi config update failed: {}".format(e))
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
         return False
+    finally:
+        if was_ro:
+            os.system("mount -o ro,remount / >/dev/null 2>&1")
 
 
 class ConfigHandler(BaseHTTPRequestHandler):
@@ -1139,7 +1212,7 @@ class ConfigHandler(BaseHTTPRequestHandler):
         except Exception:
             return False
         expected = "{}:{}".format(user, password)
-        return decoded == expected
+        return _const_time_eq(decoded, expected)
 
     def _require_auth(self):
         if not self._authorized():
@@ -1334,6 +1407,9 @@ class ConfigHandler(BaseHTTPRequestHandler):
         try:
             save_config(cfg)
             self.server.config = cfg
+            with _setup_httpd_lock:
+                if _setup_httpd is not None:
+                    _setup_httpd.config = cfg
             sync_avahi(cfg)
             if cfg.get("adb_enabled") != old_adb_enabled:
                 apply_adb_setting(cfg.get("adb_enabled"))
@@ -1526,6 +1602,9 @@ setup access point comes back on the next boot.</p>
 
             save_config(cfg)
             self.server.config = cfg
+            with _setup_httpd_lock:
+                if _setup_httpd is not None:
+                    _setup_httpd.config = cfg
             sync_avahi(cfg)
             if cfg.get("adb_enabled") != old_adb_enabled:
                 apply_adb_setting(cfg.get("adb_enabled"))
